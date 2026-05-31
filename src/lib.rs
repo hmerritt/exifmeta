@@ -6311,20 +6311,24 @@ struct WriteFramePlan {
 }
 
 fn normalize_iso_aliases(tags: &mut Vec<WriteTag>) {
-    let Some(value) = tags
+    let Some(alias) = tags
         .iter()
         .rev()
         .find(|tag| is_iso_alias(&tag.name))
-        .map(|tag| tag.value.clone())
+        .cloned()
     else {
         return;
     };
+
+    if check_standard_tag_value(&alias.name, &alias.value).is_err() {
+        return;
+    }
 
     tags.retain(|tag| !is_iso_alias(&tag.name));
     for name in ["ISO", "ISOSpeed", "ISOSpeedRatings"] {
         tags.push(WriteTag {
             name: name.to_string(),
-            value: value.clone(),
+            value: alias.value.clone(),
         });
     }
 }
@@ -6443,6 +6447,7 @@ struct WriteFileResult {
     removed_tags: usize,
     skipped: Vec<String>,
     warnings: Vec<String>,
+    invalid_tags: Vec<String>,
     errors: Vec<String>,
 }
 
@@ -6465,7 +6470,7 @@ impl WriteSummary {
         self.removed_tags += result.removed_tags;
         self.skipped_tags += result.skipped.len();
         self.warnings += result.warnings.len() + result.skipped.len();
-        self.errors += result.errors.len();
+        self.errors += result.invalid_tags.len() + result.errors.len();
     }
 }
 
@@ -6632,6 +6637,8 @@ fn apply_tags_to_image(
             }
         } else if let Some(tag) = writable_exif_tag(&tag.name, &tag.value) {
             writable_tags.push(tag);
+        } else if is_writable_standard_tag_name(&tag.name) {
+            result.invalid_tags.push(tag.name.clone());
         } else {
             custom_tags.push(CustomTag {
                 name: tag.name.clone(),
@@ -6648,13 +6655,14 @@ fn apply_tags_to_image(
     }
 
     if let Some(strip_mode) = strip_mode {
+        let error_count_before_strip = result.errors.len();
         let strip_result = strip_metadata_from_image(image, dry_run, false, strip_mode);
         result.strip_attempted = true;
         result.stripped = strip_result.stripped;
         result.removed_tags = strip_result.removed_tags;
         result.warnings.extend(strip_result.warnings);
         result.errors.extend(strip_result.errors);
-        if !result.errors.is_empty() {
+        if result.errors.len() > error_count_before_strip {
             return result;
         }
     }
@@ -6841,6 +6849,12 @@ fn append_write_file_result(rendered: &mut String, file: &WriteFileOutput) {
     }
     for warning in &file.result.warnings {
         rendered.push_str(&format!("{}\n", format_check_warning(warning)));
+    }
+    if !file.result.invalid_tags.is_empty() {
+        rendered.push_str(&format!(
+            "{}\n",
+            format_invalid_tag_values_error(&file.result.invalid_tags)
+        ));
     }
     for error in &file.result.errors {
         rendered.push_str(&format!("{}\n", format_check_error(error)));
@@ -10986,6 +11000,31 @@ frames:
     }
 
     #[test]
+    fn write_file_output_groups_invalid_standard_tag_values_like_check() {
+        colored::control::set_override(true);
+        let file = WriteFileOutput {
+            label: "frame 1 (image.jpg)".to_string(),
+            image: PathBuf::from("image.jpg"),
+            result: WriteFileResult {
+                invalid_tags: vec![
+                    "FocalLength".to_string(),
+                    "MaxApertureValue".to_string(),
+                    "ISOSpeed".to_string(),
+                    "FileSource".to_string(),
+                ],
+                ..WriteFileResult::default()
+            },
+            elapsed_ms: 17,
+            dry_run: false,
+        };
+
+        assert_eq!(
+            strip_ansi_codes(&format_write_file_result_output(&file)),
+            "wrote 0 tags\ntook 17ms\nerror: tags with invalid values (4):\n    FocalLength, MaxApertureValue, ISOSpeed, FileSource\n"
+        );
+    }
+
+    #[test]
     fn write_file_output_labels_dry_run_completion_as_would_write() {
         let file = WriteFileOutput {
             label: "frame 1 (image.jpg)".to_string(),
@@ -11145,8 +11184,106 @@ frames:
         let result = apply_tags_to_image(Path::new("image.jpg"), &tags, true, &args, None);
 
         assert_eq!(result.written, 2);
+        assert!(result.invalid_tags.is_empty());
         assert!(result.warnings.is_empty());
         assert!(result.errors.is_empty());
+    }
+
+    #[test]
+    fn write_reports_invalid_standard_tag_without_blocking_valid_tags() {
+        let directory = temporary_test_directory("write-invalid-standard-partial");
+        let image = directory.join("image.jpg");
+        std::fs::write(&image, [0xff, 0xd8, 0xff, 0xd9]).expect("test JPEG should be written");
+        let args = default_write_args();
+        let tags = vec![
+            WriteTag {
+                name: "Make".to_string(),
+                value: YamlValue::String("Nikon".to_string()),
+            },
+            WriteTag {
+                name: "ISOSpeed".to_string(),
+                value: YamlValue::String("asd".to_string()),
+            },
+        ];
+
+        let result = apply_tags_to_image(&image, &tags, false, &args, None);
+
+        assert_eq!(result.written, 1);
+        assert_eq!(result.invalid_tags, ["ISOSpeed"]);
+        assert!(result.errors.is_empty());
+        let mut summary = WriteSummary::default();
+        summary.add(&result);
+        assert_eq!(summary.errors, 1);
+        let names = exif_tag_names(&image);
+        assert!(names.contains("Make"));
+        assert!(!names.contains("ISOSpeed"));
+        let custom_tags = custom_tags_from_exif(
+            &read_metadata(&image)
+                .expect("metadata should be readable")
+                .exif,
+        );
+        assert!(!custom_tags.iter().any(|tag| tag.name == "ISOSpeed"));
+
+        let _ = std::fs::remove_dir_all(directory);
+    }
+
+    #[test]
+    fn write_dry_run_does_not_count_invalid_standard_tags_as_custom_tags() {
+        let args = default_write_args();
+        let tags = vec![
+            WriteTag {
+                name: "ISOSpeed".to_string(),
+                value: YamlValue::String("asd".to_string()),
+            },
+            WriteTag {
+                name: "FilmRoll".to_string(),
+                value: YamlValue::Number(35.into()),
+            },
+        ];
+
+        let result = apply_tags_to_image(Path::new("image.jpg"), &tags, true, &args, None);
+
+        assert_eq!(result.written, 1);
+        assert_eq!(result.invalid_tags, ["ISOSpeed"]);
+        assert!(result.errors.is_empty());
+        assert!(result.warnings.is_empty());
+    }
+
+    #[test]
+    fn write_plan_preserves_invalid_iso_alias_for_single_error() {
+        let directory = temporary_test_directory("write-plan-invalid-iso");
+        let metadata = directory.join(METADATA_FILE_NAME);
+        let image = directory.join("one.jpg");
+        let yaml = serde_yaml::from_str::<YamlValue>(
+            r#"
+exif:
+  ISOSpeed: asd
+"#,
+        )
+        .expect("test YAML should parse");
+        let args = default_write_args();
+
+        let plan = build_write_plan(&metadata, &yaml, std::slice::from_ref(&image))
+            .expect("write plan should build");
+        let frame = plan
+            .frame_for_image(&image)
+            .expect("image should have metadata");
+        assert_eq!(frame.tags.len(), 1);
+        assert_eq!(frame.tags[0].name, "ISOSpeed");
+
+        let result = apply_tags_to_image(&image, &frame.tags, true, &args, None);
+
+        assert_eq!(result.invalid_tags, ["ISOSpeed"]);
+        assert!(result.errors.is_empty());
+        assert!(!result.invalid_tags.iter().any(|tag| tag == "ISO"));
+        assert!(
+            !result
+                .invalid_tags
+                .iter()
+                .any(|tag| tag == "ISOSpeedRatings")
+        );
+
+        let _ = std::fs::remove_dir_all(directory);
     }
 
     #[test]
