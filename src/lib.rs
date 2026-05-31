@@ -6654,6 +6654,18 @@ fn apply_tags_to_image(
         }
     }
 
+    let safety_snapshot = if dry_run || writable_tags.is_empty() {
+        None
+    } else {
+        match WriteSafetySnapshot::from_image(image, strip_mode) {
+            Ok(snapshot) => Some(snapshot),
+            Err(error) => {
+                result.errors.push(error);
+                return result;
+            }
+        }
+    };
+
     if let Some(strip_mode) = strip_mode {
         let error_count_before_strip = result.errors.len();
         let strip_result = strip_metadata_from_image(image, dry_run, false, strip_mode);
@@ -6680,6 +6692,7 @@ fn apply_tags_to_image(
     }
 
     let mut pending_written = 0;
+    let mut allowed_write_keys = HashSet::new();
     for tag in writable_tags {
         let is_custom_payload = matches!(tag, WritableExifTag::UserComment(_));
         if args.no_overwrite && !is_custom_payload && metadata.get_tag(&tag).next().is_some() {
@@ -6690,6 +6703,7 @@ fn apply_tags_to_image(
             continue;
         }
 
+        allowed_write_keys.insert(ExifTagKey::from_writable_tag(&tag));
         metadata.set_tag(tag);
         pending_written += if is_custom_payload {
             custom_tags.len()
@@ -6708,12 +6722,144 @@ fn apply_tags_to_image(
             result
                 .errors
                 .push(format!("failed to write EXIF metadata: {error}"));
+        } else if let Some(snapshot) = safety_snapshot {
+            if let Err(error) = snapshot.verify_or_restore(image, &allowed_write_keys) {
+                result.errors.push(error);
+            } else {
+                result.written = pending_written;
+            }
         } else {
             result.written = pending_written;
         }
     }
 
     result
+}
+
+#[derive(Debug, Clone)]
+struct WriteSafetySnapshot {
+    file_bytes: Vec<u8>,
+    fields: Vec<ExifFieldSnapshot>,
+}
+
+impl WriteSafetySnapshot {
+    fn from_image(image: &Path, strip_mode: Option<&StripMode>) -> Result<Self, String> {
+        let file_bytes = fs::read(image).map_err(|error| {
+            format!(
+                "failed to snapshot {} before write: {error}",
+                image.display()
+            )
+        })?;
+        let metadata = read_metadata(image)
+            .map_err(|error| format!("failed to read EXIF metadata before write: {error}"))?;
+        let is_tiff = is_tiff_image(image);
+        let fields = metadata
+            .exif
+            .fields()
+            .map(|field| ExifFieldSnapshot {
+                identity: ExifFieldIdentity::from_field(field),
+                tag_key: ExifTagKey::from_field(field),
+                display_name: strip_tag_display(field),
+                removal_allowed: strip_mode.is_some_and(|mode| mode.should_remove(field, is_tiff)),
+            })
+            .collect();
+
+        Ok(Self { file_bytes, fields })
+    }
+
+    fn verify_or_restore(
+        &self,
+        image: &Path,
+        allowed_write_keys: &HashSet<ExifTagKey>,
+    ) -> Result<(), String> {
+        match self.verify(image, allowed_write_keys) {
+            Ok(()) => Ok(()),
+            Err(error) => {
+                let restore_result = fs::write(image, &self.file_bytes).map_err(|restore_error| {
+                    format!("{error}; failed to restore original file: {restore_error}")
+                });
+                restore_result.and(Err(error))
+            }
+        }
+    }
+
+    fn verify(&self, image: &Path, allowed_write_keys: &HashSet<ExifTagKey>) -> Result<(), String> {
+        let metadata = read_metadata(image)
+            .map_err(|error| format!("failed to verify EXIF metadata after write: {error}"))?;
+        let after_fields = metadata
+            .exif
+            .fields()
+            .map(ExifFieldIdentity::from_field)
+            .collect::<HashSet<_>>();
+        let mut missing = self
+            .fields
+            .iter()
+            .filter(|field| {
+                !field.removal_allowed
+                    && !allowed_write_keys.contains(&field.tag_key)
+                    && !after_fields.contains(&field.identity)
+            })
+            .map(|field| field.display_name.clone())
+            .collect::<Vec<_>>();
+        missing.sort();
+        missing.dedup();
+
+        if missing.is_empty() {
+            Ok(())
+        } else {
+            Err(format!(
+                "write would remove existing EXIF tags: {}",
+                missing.join(", ")
+            ))
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+struct ExifFieldSnapshot {
+    identity: ExifFieldIdentity,
+    tag_key: ExifTagKey,
+    display_name: String,
+    removal_allowed: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct ExifFieldIdentity {
+    ifd: usize,
+    tag_key: ExifTagKey,
+}
+
+impl ExifFieldIdentity {
+    fn from_field(field: &Field) -> Self {
+        Self {
+            ifd: usize::from(field.ifd_num.index()),
+            tag_key: ExifTagKey::from_field(field),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct ExifTagKey {
+    group: String,
+    tag_id: u16,
+}
+
+impl ExifTagKey {
+    fn from_field(field: &Field) -> Self {
+        Self {
+            group: writable_group_from_context(field.tag.context())
+                .map(|group| format!("{group:?}"))
+                .unwrap_or_else(|| format!("{:?}", field.tag.context())),
+            tag_id: field.tag.number(),
+        }
+    }
+
+    fn from_writable_tag(tag: &WritableExifTag) -> Self {
+        Self {
+            group: format!("{:?}", tag.get_group()),
+            tag_id: tag.as_u16(),
+        }
+    }
 }
 
 fn writable_user_comment_has_custom_payload(tag: &WritableExifTag) -> bool {
@@ -7622,6 +7768,44 @@ mod tests {
 
         assert_eq!(result.written, 1);
         assert!(exif_tag_names(&image).contains("Make"));
+
+        let _ = std::fs::remove_dir_all(directory);
+    }
+
+    #[test]
+    fn interactive_standard_write_preserves_existing_standard_tags() {
+        let directory = temporary_test_directory("interactive-standard-write-preserves");
+        let image = directory.join("image.jpg");
+        write_test_exif_tags(
+            &image,
+            [
+                ("Make", "Nikon"),
+                ("Model", "F3"),
+                ("Artist", "Harry Merritt"),
+            ],
+        );
+
+        let result = apply_interactive_tag_to_image(
+            &image,
+            "Model",
+            YamlValue::String("FM2".to_string()),
+            InteractiveTagKind::Standard,
+            false,
+        )
+        .expect("interactive write should run");
+
+        assert!(result.errors.is_empty(), "{:?}", result.errors);
+        assert_eq!(result.written, 1);
+        let names = exif_tag_names(&image);
+        assert!(names.contains("Make"));
+        assert!(names.contains("Model"));
+        assert!(names.contains("Artist"));
+        let raw = format_read_output(
+            &image,
+            &read_metadata(&image).expect("metadata should be readable"),
+            ReadFormat::Raw,
+        );
+        assert!(raw.contains(r#"Model   "FM2""#));
 
         let _ = std::fs::remove_dir_all(directory);
     }
@@ -10292,6 +10476,74 @@ mod tests {
         let names = exif_tag_names(&image);
         assert!(!names.contains("Make"));
         assert!(!names.contains("Model"));
+        assert!(names.contains("Artist"));
+
+        let _ = std::fs::remove_dir_all(directory);
+    }
+
+    #[test]
+    fn write_one_tag_preserves_existing_standard_tags() {
+        let directory = temporary_test_directory("write-preserves-existing-standard-tags");
+        let image = directory.join("image.jpg");
+        write_test_exif_tags(
+            &image,
+            [
+                ("Make", "Nikon"),
+                ("Model", "F3"),
+                ("Artist", "Harry Merritt"),
+            ],
+        );
+        let args = default_write_args();
+        let tags = vec![WriteTag {
+            name: "Model".to_string(),
+            value: YamlValue::String("FM2".to_string()),
+        }];
+
+        let result = apply_tags_to_image(&image, &tags, false, &args, None);
+
+        assert!(result.errors.is_empty(), "{:?}", result.errors);
+        assert_eq!(result.written, 1);
+        let names = exif_tag_names(&image);
+        assert!(names.contains("Make"));
+        assert!(names.contains("Model"));
+        assert!(names.contains("Artist"));
+
+        let _ = std::fs::remove_dir_all(directory);
+    }
+
+    #[test]
+    fn write_safety_snapshot_restores_when_unrelated_tag_disappears() {
+        let directory = temporary_test_directory("write-safety-rollback");
+        let image = directory.join("image.jpg");
+        write_test_exif_tags(
+            &image,
+            [
+                ("Make", "Nikon"),
+                ("Model", "F3"),
+                ("Artist", "Harry Merritt"),
+            ],
+        );
+        let original_bytes = std::fs::read(&image).expect("image should be readable");
+        let snapshot =
+            WriteSafetySnapshot::from_image(&image, None).expect("snapshot should be created");
+        write_test_exif_tags(&image, [("Make", "Nikon"), ("Artist", "Harry Merritt")]);
+        let allowed_write_keys = HashSet::from([ExifTagKey {
+            group: format!("{:?}", ExifTagGroup::GENERIC),
+            tag_id: 0x013b,
+        }]);
+
+        let error = snapshot
+            .verify_or_restore(&image, &allowed_write_keys)
+            .expect_err("missing unrelated tag should fail verification");
+
+        assert!(error.contains("write would remove existing EXIF tags: Model"));
+        assert_eq!(
+            std::fs::read(&image).expect("restored image should be readable"),
+            original_bytes
+        );
+        let names = exif_tag_names(&image);
+        assert!(names.contains("Make"));
+        assert!(names.contains("Model"));
         assert!(names.contains("Artist"));
 
         let _ = std::fs::remove_dir_all(directory);
