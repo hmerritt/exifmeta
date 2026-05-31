@@ -6808,13 +6808,10 @@ fn append_write_metadata_group(
     output: &WriteOutput,
 ) {
     append_spaced_check_heading(rendered, first_group, "write");
-    rendered.push_str(&format!(
-        "metadata file: {}\n",
-        output.metadata_path.display()
-    ));
-    rendered.push_str(&format!("targets: {}\n", output.target_count));
+    append_check_file_row(rendered, "metadata file", output.metadata_path.display());
+    append_check_file_row(rendered, "targets", output.target_count);
     if output.dry_run {
-        rendered.push_str(&format!("mode: {}\n", "dry-run".yellow()));
+        append_check_file_row(rendered, "mode", "dry-run".yellow());
     }
     for warning in &output.file_warnings {
         rendered.push_str(&format!("{}\n", format_check_warning(warning)));
@@ -6915,7 +6912,7 @@ fn append_write_overview_group(
 }
 
 fn append_write_overview_row(rendered: &mut String, label: &str, value: impl std::fmt::Display) {
-    rendered.push_str(&format!("{label:<14} {value}\n"));
+    append_check_file_row(rendered, label, value);
 }
 
 fn format_write_duration(elapsed_ms: u128) -> String {
@@ -9739,8 +9736,8 @@ mod tests {
         assert!(rendered.contains("mode: all"));
         assert!(rendered.contains("targets: 1"));
         assert!(rendered.contains("image.jpg\nwould strip EXIF\nremoved 0 tags\ntook 17ms"));
-        assert!(rendered.contains("would strip    1"));
-        assert!(rendered.contains("status         success"));
+        assert!(rendered.contains("would strip      1"));
+        assert!(rendered.contains("status           success"));
     }
 
     #[test]
@@ -10815,7 +10812,13 @@ frames:
         let plain = strip_ansi_codes(&rendered);
 
         assert!(plain.starts_with("write "));
-        assert!(plain.contains("mode: dry-run\n\nframes "));
+        assert!(plain.contains("metadata file    metadata.yml\n"));
+        assert!(plain.contains("targets          3\n"));
+        assert!(plain.contains("mode             dry-run\n\nframes "));
+        assert!(!plain.contains("metadata file:"));
+        assert!(!plain.contains("targets:"));
+        assert!(!plain.contains("mode:"));
+        assert!(rendered.contains("mode             \u{1b}[33mdry-run\u{1b}[0m"));
         assert!(plain.contains("frames "));
         assert!(plain.contains("frame 1 (image.jpg)\nwrote 2 tags\ntook 42ms"));
         assert!(rendered.contains("\u{1b}[94mframes"));
@@ -10831,17 +10834,17 @@ frames:
         assert!(plain.contains("missing.jpg\nskipped: no metadata"));
         assert!(plain.contains("skipped: no metadata\n\noverview "));
         assert!(rendered.contains("\u{1b}[94moverview"));
-        assert!(plain.contains("errors         0"));
-        assert!(plain.contains("warnings       1"));
-        assert!(plain.contains("written        3"));
-        assert!(plain.contains("stripped       0"));
-        assert!(plain.contains("removed tags   0"));
-        assert!(plain.contains("skipped        0"));
-        assert!(plain.contains("files skipped  1"));
-        assert!(plain.contains("took           42ms"));
-        assert!(plain.contains("status         success (with warnings)"));
+        assert!(plain.contains("errors           0"));
+        assert!(plain.contains("warnings         1"));
+        assert!(plain.contains("written          3"));
+        assert!(plain.contains("stripped         0"));
+        assert!(plain.contains("removed tags     0"));
+        assert!(plain.contains("skipped          0"));
+        assert!(plain.contains("files skipped    1"));
+        assert!(plain.contains("took             42ms"));
+        assert!(plain.contains("status           success (with warnings)"));
         assert!(!plain.contains("write:"));
-        assert!(rendered.contains("status         \u{1b}[32msuccess\u{1b}[0m (with warnings)"));
+        assert!(rendered.contains("status           \u{1b}[32msuccess\u{1b}[0m (with warnings)"));
     }
 
     #[test]
@@ -10929,10 +10932,10 @@ frames:
         let rendered = format_write_overview_output(&summary);
         let plain = strip_ansi_codes(&rendered);
 
-        assert!(plain.contains("warnings       0"));
-        assert!(plain.contains("status         success\n"));
+        assert!(plain.contains("warnings         0"));
+        assert!(plain.contains("status           success\n"));
         assert!(!plain.contains("(with warnings)"));
-        assert!(rendered.contains("status         \u{1b}[32msuccess"));
+        assert!(rendered.contains("status           \u{1b}[32msuccess"));
     }
 
     #[test]
@@ -10947,9 +10950,9 @@ frames:
         let rendered = format_write_overview_output(&summary);
         let plain = strip_ansi_codes(&rendered);
 
-        assert!(plain.contains("status         fail\n"));
+        assert!(plain.contains("status           fail\n"));
         assert!(!plain.contains("(with warnings)"));
-        assert!(rendered.contains("status         \u{1b}[31mfail"));
+        assert!(rendered.contains("status           \u{1b}[31mfail"));
     }
 
     #[test]
