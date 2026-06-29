@@ -1,6 +1,6 @@
 use std::collections::{BTreeMap, HashSet};
 use std::fs::{self, File, FileTimes, Metadata, OpenOptions};
-use std::io::{self, BufReader, Read, Write};
+use std::io::{self, BufReader, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::ptr::NonNull;
 use std::sync::{
@@ -2359,6 +2359,10 @@ fn rendered_line_count(value: &str, width: u16) -> usize {
 }
 
 fn read_metadata(image: &Path) -> Result<ReadMetadata, String> {
+    if is_bigtiff_image(image) {
+        return read_bigtiff_metadata(image);
+    }
+
     let file = File::open(image)
         .map_err(|error| format!("failed to open {}: {error}", image.display()))?;
     let mut reader = BufReader::new(file);
@@ -2367,6 +2371,46 @@ fn read_metadata(image: &Path) -> Result<ReadMetadata, String> {
     let exif = Reader::new()
         .continue_on_error(true)
         .read_from_container(&mut reader)
+        .or_else(|error| match error {
+            ExifError::NotFound(_) => Ok(empty_exif()),
+            error => error.distill_partial_result(|errors| {
+                warnings.extend(errors.into_iter().map(|error| error.to_string()));
+            }),
+        })
+        .map_err(|error| {
+            format!(
+                "failed to read EXIF metadata from {}: {error}",
+                image.display()
+            )
+        })?;
+
+    let file_info = ReadFileInfo::from_path(image, &exif)?;
+
+    Ok(ReadMetadata {
+        exif,
+        warnings,
+        file_info,
+    })
+}
+
+fn read_bigtiff_metadata(image: &Path) -> Result<ReadMetadata, String> {
+    let tiff = PreserveTiffFile::read(image).map_err(|error| {
+        format!(
+            "failed to read EXIF metadata from {}: {error}",
+            image.display()
+        )
+    })?;
+    let mut warnings = Vec::new();
+    let raw = tiff.to_classic_exif(&mut warnings).map_err(|error| {
+        format!(
+            "failed to read EXIF metadata from {}: {error}",
+            image.display()
+        )
+    })?;
+
+    let exif = Reader::new()
+        .continue_on_error(true)
+        .read_raw(raw)
         .or_else(|error| match error {
             ExifError::NotFound(_) => Ok(empty_exif()),
             error => error.distill_partial_result(|errors| {
@@ -3159,7 +3203,11 @@ fn file_kind_from_signature(
         return Some(("PNG", "png", "image/png"));
     }
 
-    if signature.starts_with(b"II*\0") || signature.starts_with(b"MM\0*") {
+    if signature.starts_with(b"II*\0")
+        || signature.starts_with(b"MM\0*")
+        || signature.starts_with(b"II+\0")
+        || signature.starts_with(b"MM\0+")
+    {
         return Some(("TIFF", "tif", "image/tiff"));
     }
 
@@ -3190,7 +3238,7 @@ fn file_kind_from_extension(image: &Path) -> Option<(&'static str, &'static str,
     match file_extension(image)?.as_str() {
         "jpg" | "jpeg" => Some(("JPEG", "jpg", "image/jpeg")),
         "png" => Some(("PNG", "png", "image/png")),
-        "tif" | "tiff" => Some(("TIFF", "tif", "image/tiff")),
+        "tif" | "tiff" | "btf" | "btiff" | "tf8" => Some(("TIFF", "tif", "image/tiff")),
         "webp" => Some(("WEBP", "webp", "image/webp")),
         "jxl" => Some(("JXL", "jxl", "image/jxl")),
         "heif" | "hif" => Some(("HEIF", "heif", "image/heif")),
@@ -5583,6 +5631,27 @@ fn strip_metadata_from_image(
         } else {
             let mut metadata = match WritableMetadata::new_from_path(image) {
                 Ok(metadata) => metadata,
+                Err(error) if is_tiff => {
+                    if let Err(fallback_error) = tiff_preserve_remove_tags(image, &planned_removals)
+                    {
+                        result.errors.push(format!(
+                            "failed to read writable EXIF metadata: {error}; preserving TIFF strip fallback failed: {fallback_error}"
+                        ));
+                        return result;
+                    }
+                    result.stripped = true;
+                    if verify {
+                        match verify_strip_result(image, mode) {
+                            Ok(()) => {
+                                result.verified = true;
+                            }
+                            Err(error) => {
+                                result.errors.push(format!("verification failed: {error}"))
+                            }
+                        }
+                    }
+                    return result;
+                }
                 Err(error) => {
                     result
                         .errors
@@ -5675,8 +5744,20 @@ fn set_file_timestamps(image: &Path, timestamp: SystemTime) -> Result<(), String
 }
 
 fn strip_tiff_full_metadata(image: &Path) -> Result<(), String> {
-    let mut metadata = WritableMetadata::new_from_path(image)
-        .map_err(|error| format!("failed to read writable EXIF metadata: {error}"))?;
+    if is_bigtiff_image(image) {
+        return tiff_preserve_strip_full_metadata(image);
+    }
+
+    let mut metadata = match WritableMetadata::new_from_path(image) {
+        Ok(metadata) => metadata,
+        Err(error) => {
+            return tiff_preserve_strip_full_metadata(image).map_err(|fallback_error| {
+                format!(
+                    "failed to read writable EXIF metadata: {error}; preserving TIFF strip fallback failed: {fallback_error}"
+                )
+            });
+        }
+    };
     let preserved_tags = metadata
         .get_ifds()
         .iter()
@@ -5798,6 +5879,11 @@ fn is_tiff_image(image: &Path) -> bool {
     detect_file_kind(image).file_type == "TIFF"
 }
 
+fn is_bigtiff_image(image: &Path) -> bool {
+    read_file_signature(image)
+        .is_some_and(|signature| signature.starts_with(b"II+\0") || signature.starts_with(b"MM\0+"))
+}
+
 fn is_required_tiff_structural_field(field: &Field) -> bool {
     field.tag.context() == Context::Tiff
         && (TIFF_VISUAL_STRUCTURAL_TAG_IDS.contains(&field.tag.number())
@@ -5843,6 +5929,7 @@ const TIFF_VISUAL_STRUCTURAL_TAG_IDS: &[u16] = &[
     0x0143, // TileLength
     0x0144, // TileOffsets
     0x0145, // TileByteCounts
+    0x014A, // SubIFDs
     0x0152, // ExtraSamples
     0x0153, // SampleFormat
     0x8773, // ICC profile
@@ -6655,15 +6742,6 @@ fn apply_tags_to_image(
         }
     }
 
-    if !dry_run && !writable_tags.is_empty() {
-        if let Some(error) = bigtiff_write_error(image) {
-            result
-                .errors
-                .push(format!("failed to write EXIF metadata: {error}"));
-            return result;
-        }
-    }
-
     let safety_snapshot = if dry_run || writable_tags.is_empty() {
         None
     } else {
@@ -6839,15 +6917,6 @@ fn readable_metadata_has_writable_tag(metadata: &ReadMetadata, tag: &WritableExi
         .any(|field| ExifTagKey::from_field(field) == key)
 }
 
-fn bigtiff_write_error(image: &Path) -> Option<String> {
-    let signature = read_file_signature(image)?;
-    if signature.starts_with(b"II+\0") || signature.starts_with(b"MM\0+") {
-        Some("BigTIFF is not supported for TIFF metadata writes".to_string())
-    } else {
-        None
-    }
-}
-
 const TIFF_EXIF_IFD_POINTER_TAG: u16 = 0x8769;
 const TIFF_GPS_IFD_POINTER_TAG: u16 = 0x8825;
 const TIFF_INTEROP_IFD_POINTER_TAG: u16 = 0xA005;
@@ -6858,154 +6927,622 @@ fn tiff_preserve_write_tags(image: &Path, tags: &[WritableExifTag]) -> Result<()
     file.write(image)
 }
 
+fn tiff_preserve_remove_tags(image: &Path, targets: &[StripRemovalTarget]) -> Result<(), String> {
+    let mut file = PreserveTiffFile::read(image)?;
+    file.remove_targets(targets);
+    file.write(image)
+}
+
+fn tiff_preserve_strip_full_metadata(image: &Path) -> Result<(), String> {
+    let mut file = PreserveTiffFile::read(image)?;
+    file.strip_full_metadata();
+    file.write(image)
+}
+
 #[derive(Debug, Clone)]
 struct PreserveTiffFile {
     bytes: Vec<u8>,
     endian: PreserveTiffEndian,
-    ifd0: PreserveTiffIfd,
-    exif: Option<PreserveTiffIfd>,
-    gps: Option<PreserveTiffIfd>,
-    interop: Option<PreserveTiffIfd>,
+    layout: PreserveTiffLayout,
+    ifds: Vec<PreserveTiffGenericIfd>,
 }
 
 impl PreserveTiffFile {
     fn read(path: &Path) -> Result<Self, String> {
         let bytes = fs::read(path)
             .map_err(|error| format!("failed to read {}: {error}", path.display()))?;
-        if bytes.len() < 8 {
-            return Err("TIFF file is too short".to_string());
-        }
-
         let endian = PreserveTiffEndian::from_header(&bytes)?;
         let magic = endian.read_u16_at(&bytes, 2)?;
-        match magic {
-            42 => {}
-            43 => return Err("BigTIFF is not supported for TIFF metadata writes".to_string()),
-            _ => return Err(format!("unsupported TIFF magic number {magic}")),
+        let layout = PreserveTiffLayout::from_magic(&bytes, endian, magic)?;
+        let mut next_ifd_offset = layout.read_first_ifd_offset(endian, &bytes)?;
+        let mut seen_offsets = HashSet::new();
+        let mut ifds = Vec::new();
+
+        while next_ifd_offset != 0 {
+            if !seen_offsets.insert(next_ifd_offset) {
+                return Err(format!("TIFF IFD chain loops at offset {next_ifd_offset}"));
+            }
+
+            let ifd = PreserveTiffIfd::read(&bytes, endian, layout, next_ifd_offset)?;
+            next_ifd_offset = ifd.next_ifd_offset;
+            let exif = PreserveTiffIfd::read_child(
+                &bytes,
+                endian,
+                layout,
+                &ifd,
+                TIFF_EXIF_IFD_POINTER_TAG,
+            )?;
+            let gps = PreserveTiffIfd::read_child(
+                &bytes,
+                endian,
+                layout,
+                &ifd,
+                TIFF_GPS_IFD_POINTER_TAG,
+            )?;
+            let interop = match exif.as_ref() {
+                Some(exif) => PreserveTiffIfd::read_child(
+                    &bytes,
+                    endian,
+                    layout,
+                    exif,
+                    TIFF_INTEROP_IFD_POINTER_TAG,
+                )?,
+                None => None,
+            };
+            ifds.push(PreserveTiffGenericIfd {
+                ifd,
+                exif,
+                gps,
+                interop,
+            });
         }
 
-        let ifd0_offset = endian.read_u32_at(&bytes, 4)?;
-        let ifd0 = PreserveTiffIfd::read(&bytes, endian, ifd0_offset)?;
-        let exif = PreserveTiffIfd::read_child(&bytes, endian, &ifd0, TIFF_EXIF_IFD_POINTER_TAG)?;
-        let gps = PreserveTiffIfd::read_child(&bytes, endian, &ifd0, TIFF_GPS_IFD_POINTER_TAG)?;
-        let interop = match exif.as_ref() {
-            Some(exif) => {
-                PreserveTiffIfd::read_child(&bytes, endian, exif, TIFF_INTEROP_IFD_POINTER_TAG)?
-            }
-            None => None,
-        };
+        if ifds.is_empty() {
+            ifds.push(PreserveTiffGenericIfd::empty());
+        }
 
         Ok(Self {
             bytes,
             endian,
-            ifd0,
-            exif,
-            gps,
-            interop,
+            layout,
+            ifds,
         })
     }
 
+    #[cfg(test)]
+    fn ifd0(&self) -> &PreserveTiffIfd {
+        &self.ifds[0].ifd
+    }
+
     fn apply_writable_tags(&mut self, tags: &[WritableExifTag]) {
+        if self.ifds.is_empty() {
+            self.ifds.push(PreserveTiffGenericIfd::empty());
+        }
+        let ifd0 = &mut self.ifds[0];
+
         for tag in tags {
             let entry = PreserveTiffValueEntry::from_writable_tag(tag, self.endian);
             match tag.get_group() {
-                ExifTagGroup::GENERIC => self.ifd0.set_value_entry(entry),
-                ExifTagGroup::EXIF => self
+                ExifTagGroup::GENERIC => ifd0.ifd.set_value_entry(entry),
+                ExifTagGroup::EXIF => ifd0
                     .exif
                     .get_or_insert_with(PreserveTiffIfd::empty)
                     .set_value_entry(entry),
-                ExifTagGroup::GPS => self
+                ExifTagGroup::GPS => ifd0
                     .gps
                     .get_or_insert_with(PreserveTiffIfd::empty)
                     .set_value_entry(entry),
-                ExifTagGroup::INTEROP => self
+                ExifTagGroup::INTEROP => ifd0
                     .interop
                     .get_or_insert_with(PreserveTiffIfd::empty)
                     .set_value_entry(entry),
             }
         }
 
-        if self.interop.is_some() && self.exif.is_none() {
-            self.exif = Some(PreserveTiffIfd::empty());
+        if ifd0.interop.is_some() && ifd0.exif.is_none() {
+            ifd0.exif = Some(PreserveTiffIfd::empty());
+        }
+    }
+
+    fn remove_targets(&mut self, targets: &[StripRemovalTarget]) {
+        for target in targets {
+            for ifd in &mut self.ifds {
+                match target.group {
+                    ExifTagGroup::GENERIC => {
+                        ifd.ifd.remove_tag(target.tag_id);
+                        match target.tag_id {
+                            TIFF_EXIF_IFD_POINTER_TAG => ifd.exif = None,
+                            TIFF_GPS_IFD_POINTER_TAG => ifd.gps = None,
+                            _ => {}
+                        }
+                    }
+                    ExifTagGroup::EXIF => {
+                        if let Some(exif) = ifd.exif.as_mut() {
+                            exif.remove_tag(target.tag_id);
+                        }
+                        if target.tag_id == TIFF_INTEROP_IFD_POINTER_TAG {
+                            ifd.interop = None;
+                        }
+                    }
+                    ExifTagGroup::GPS => {
+                        if let Some(gps) = ifd.gps.as_mut() {
+                            gps.remove_tag(target.tag_id);
+                        }
+                    }
+                    ExifTagGroup::INTEROP => {
+                        if let Some(interop) = ifd.interop.as_mut() {
+                            interop.remove_tag(target.tag_id);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    fn strip_full_metadata(&mut self) {
+        for ifd in &mut self.ifds {
+            ifd.ifd.retain_tags(TIFF_VISUAL_STRUCTURAL_TAG_IDS);
+            ifd.exif = None;
+            ifd.gps = None;
+            ifd.interop = None;
         }
     }
 
     fn write(mut self, path: &Path) -> Result<(), String> {
-        let mut append_offset = align_offset(
-            u32::try_from(self.bytes.len())
-                .map_err(|_| "TIFF file is too large for classic TIFF offsets".to_string())?,
-        );
-        if self.bytes.len() < append_offset as usize {
-            self.bytes.resize(append_offset as usize, 0);
+        let original_len = fs::metadata(path)
+            .map_err(|error| format!("failed to read {} metadata: {error}", path.display()))?
+            .len();
+        let (first_ifd_offset, appended) = self.encode_appended_ifds(original_len, self.layout)?;
+        let mut file = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(path)
+            .map_err(|error| format!("failed to open {} for writing: {error}", path.display()))?;
+        file.seek(SeekFrom::End(0))
+            .map_err(|error| format!("failed to seek {}: {error}", path.display()))?;
+        file.write_all(&appended).map_err(|error| {
+            format!(
+                "failed to append TIFF metadata to {}: {error}",
+                path.display()
+            )
+        })?;
+        file.seek(SeekFrom::Start(
+            u64::try_from(self.layout.first_ifd_offset_position())
+                .expect("TIFF header offset position should fit u64"),
+        ))
+        .map_err(|error| format!("failed to seek {} header: {error}", path.display()))?;
+        file.write_all(&self.layout.offset_bytes(self.endian, first_ifd_offset)?)
+            .map_err(|error| format!("failed to update {} TIFF header: {error}", path.display()))
+    }
+
+    fn encode_appended_ifds(
+        &mut self,
+        base_offset: u64,
+        layout: PreserveTiffLayout,
+    ) -> Result<(u64, Vec<u8>), String> {
+        if self.ifds.is_empty() {
+            self.ifds.push(PreserveTiffGenericIfd::empty());
         }
 
-        let interop_offset = if let Some(interop) = self.interop.as_ref() {
-            let offset = append_offset;
-            let encoded = interop.encode(self.endian, offset, 0)?;
-            append_offset = checked_next_offset(offset, encoded.len())?;
-            self.bytes.extend_from_slice(&encoded);
-            Some(offset)
-        } else {
-            None
+        let mut output = Vec::new();
+        let mut cursor = base_offset;
+        let mut next_ifd_offset = 0;
+
+        for ifd in self.ifds.iter_mut().rev() {
+            let interop_offset = if let Some(interop) = ifd.interop.as_ref() {
+                Some(append_encoded_ifd_with_base(
+                    &mut output,
+                    base_offset,
+                    &mut cursor,
+                    layout,
+                    self.endian,
+                    interop,
+                    0,
+                )?)
+            } else {
+                None
+            };
+
+            let exif_offset = if let Some(exif) = ifd.exif.as_mut() {
+                if let Some(interop_offset) = interop_offset {
+                    exif.remove_tag(TIFF_INTEROP_IFD_POINTER_TAG);
+                    exif.set_pointer_entry(
+                        TIFF_INTEROP_IFD_POINTER_TAG,
+                        interop_offset,
+                        self.endian,
+                        layout,
+                    );
+                }
+                Some(append_encoded_ifd_with_base(
+                    &mut output,
+                    base_offset,
+                    &mut cursor,
+                    layout,
+                    self.endian,
+                    exif,
+                    0,
+                )?)
+            } else {
+                None
+            };
+
+            let gps_offset = if let Some(gps) = ifd.gps.as_ref() {
+                Some(append_encoded_ifd_with_base(
+                    &mut output,
+                    base_offset,
+                    &mut cursor,
+                    layout,
+                    self.endian,
+                    gps,
+                    0,
+                )?)
+            } else {
+                None
+            };
+
+            if let Some(exif_offset) = exif_offset {
+                ifd.ifd.remove_tag(TIFF_EXIF_IFD_POINTER_TAG);
+                ifd.ifd.set_pointer_entry(
+                    TIFF_EXIF_IFD_POINTER_TAG,
+                    exif_offset,
+                    self.endian,
+                    layout,
+                );
+            }
+            if let Some(gps_offset) = gps_offset {
+                ifd.ifd.remove_tag(TIFF_GPS_IFD_POINTER_TAG);
+                ifd.ifd.set_pointer_entry(
+                    TIFF_GPS_IFD_POINTER_TAG,
+                    gps_offset,
+                    self.endian,
+                    layout,
+                );
+            }
+
+            next_ifd_offset = append_encoded_ifd_with_base(
+                &mut output,
+                base_offset,
+                &mut cursor,
+                layout,
+                self.endian,
+                &ifd.ifd,
+                next_ifd_offset,
+            )?;
+        }
+
+        Ok((next_ifd_offset, output))
+    }
+
+    fn to_classic_exif(&self, warnings: &mut Vec<String>) -> Result<Vec<u8>, String> {
+        let classic_layout = PreserveTiffLayout::Classic;
+        let mut output = Vec::new();
+        match self.endian {
+            PreserveTiffEndian::Little => output.extend_from_slice(b"II*\0"),
+            PreserveTiffEndian::Big => output.extend_from_slice(b"MM\0*"),
+        }
+        output.extend_from_slice(&[0, 0, 0, 0]);
+
+        let mut cursor = 8;
+        let mut next_ifd_offset = 0;
+        for ifd in self.ifds.iter().rev() {
+            let interop_offset = if let Some(interop) = ifd.interop.as_ref() {
+                let interop = self.classic_ifd_from_source(interop, &[], warnings)?;
+                Some(append_encoded_ifd_with_base(
+                    &mut output,
+                    0,
+                    &mut cursor,
+                    classic_layout,
+                    self.endian,
+                    &interop,
+                    0,
+                )?)
+            } else {
+                None
+            };
+
+            let exif_offset = if let Some(exif) = ifd.exif.as_ref() {
+                let mut exif =
+                    self.classic_ifd_from_source(exif, &[TIFF_INTEROP_IFD_POINTER_TAG], warnings)?;
+                if let Some(interop_offset) = interop_offset {
+                    exif.set_pointer_entry(
+                        TIFF_INTEROP_IFD_POINTER_TAG,
+                        interop_offset,
+                        self.endian,
+                        classic_layout,
+                    );
+                }
+                Some(append_encoded_ifd_with_base(
+                    &mut output,
+                    0,
+                    &mut cursor,
+                    classic_layout,
+                    self.endian,
+                    &exif,
+                    0,
+                )?)
+            } else {
+                None
+            };
+
+            let gps_offset = if let Some(gps) = ifd.gps.as_ref() {
+                let gps = self.classic_ifd_from_source(gps, &[], warnings)?;
+                Some(append_encoded_ifd_with_base(
+                    &mut output,
+                    0,
+                    &mut cursor,
+                    classic_layout,
+                    self.endian,
+                    &gps,
+                    0,
+                )?)
+            } else {
+                None
+            };
+
+            let mut classic_ifd = self.classic_ifd_from_source(
+                &ifd.ifd,
+                &[TIFF_EXIF_IFD_POINTER_TAG, TIFF_GPS_IFD_POINTER_TAG],
+                warnings,
+            )?;
+            if let Some(exif_offset) = exif_offset {
+                classic_ifd.set_pointer_entry(
+                    TIFF_EXIF_IFD_POINTER_TAG,
+                    exif_offset,
+                    self.endian,
+                    classic_layout,
+                );
+            }
+            if let Some(gps_offset) = gps_offset {
+                classic_ifd.set_pointer_entry(
+                    TIFF_GPS_IFD_POINTER_TAG,
+                    gps_offset,
+                    self.endian,
+                    classic_layout,
+                );
+            }
+
+            next_ifd_offset = append_encoded_ifd_with_base(
+                &mut output,
+                0,
+                &mut cursor,
+                classic_layout,
+                self.endian,
+                &classic_ifd,
+                next_ifd_offset,
+            )?;
+        }
+
+        if next_ifd_offset == 0 {
+            next_ifd_offset = append_encoded_ifd_with_base(
+                &mut output,
+                0,
+                &mut cursor,
+                classic_layout,
+                self.endian,
+                &PreserveTiffIfd::empty(),
+                0,
+            )?;
+        }
+        classic_layout.write_offset_at(&mut output, self.endian, 4, next_ifd_offset)?;
+        Ok(output)
+    }
+
+    fn classic_ifd_from_source(
+        &self,
+        ifd: &PreserveTiffIfd,
+        skip_tags: &[u16],
+        warnings: &mut Vec<String>,
+    ) -> Result<PreserveTiffIfd, String> {
+        let mut classic = PreserveTiffIfd::empty();
+        for entry in &ifd.entries {
+            if skip_tags.contains(&entry.tag_id()) {
+                continue;
+            }
+
+            match entry {
+                PreserveTiffWriteEntry::Raw(entry) => {
+                    if let Some(entry) = self.classic_value_entry_from_raw(entry, warnings)? {
+                        classic.entries.push(PreserveTiffWriteEntry::Value(entry));
+                    }
+                }
+                PreserveTiffWriteEntry::Value(entry) => {
+                    if let Some(entry) = self.classic_value_entry_from_value(entry, warnings) {
+                        classic.entries.push(PreserveTiffWriteEntry::Value(entry));
+                    }
+                }
+            }
+        }
+        Ok(classic)
+    }
+
+    fn classic_value_entry_from_raw(
+        &self,
+        entry: &PreserveTiffRawEntry,
+        warnings: &mut Vec<String>,
+    ) -> Result<Option<PreserveTiffValueEntry>, String> {
+        if u32::try_from(entry.count).is_err() {
+            warnings.push(format!(
+                "omitting BigTIFF tag 0x{:04X}: component count does not fit classic EXIF",
+                entry.tag_id
+            ));
+            return Ok(None);
+        }
+        if tiff_type_size(entry.type_id).is_none() {
+            warnings.push(format!(
+                "omitting BigTIFF tag 0x{:04X}: unsupported TIFF field type {}",
+                entry.tag_id, entry.type_id
+            ));
+            return Ok(None);
+        }
+
+        let value = self.raw_entry_value_bytes(entry)?;
+        let converted = match entry.type_id {
+            1 | 2 | 3 | 4 | 5 | 6 | 7 | 8 | 9 | 10 | 11 | 12 => PreserveTiffValueEntry {
+                tag_id: entry.tag_id,
+                type_id: entry.type_id,
+                count: entry.count,
+                value,
+            },
+            13 => PreserveTiffValueEntry {
+                tag_id: entry.tag_id,
+                type_id: 4,
+                count: entry.count,
+                value,
+            },
+            16 | 18 => {
+                let mut converted = Vec::new();
+                for chunk in value.chunks_exact(8) {
+                    let value = self.endian.read_u64_from_slice(chunk)?;
+                    let value = match u32::try_from(value) {
+                        Ok(value) => value,
+                        Err(_) => {
+                            warnings.push(format!(
+                                "omitting BigTIFF tag 0x{:04X}: 64-bit value cannot be represented in classic EXIF",
+                                entry.tag_id
+                            ));
+                            return Ok(None);
+                        }
+                    };
+                    self.endian.write_u32(&mut converted, value);
+                }
+                PreserveTiffValueEntry {
+                    tag_id: entry.tag_id,
+                    type_id: 4,
+                    count: entry.count,
+                    value: converted,
+                }
+            }
+            17 => {
+                let mut converted = Vec::new();
+                for chunk in value.chunks_exact(8) {
+                    let value = self.endian.read_i64_from_slice(chunk)?;
+                    let value = match i32::try_from(value) {
+                        Ok(value) => value,
+                        Err(_) => {
+                            warnings.push(format!(
+                                "omitting BigTIFF tag 0x{:04X}: 64-bit value cannot be represented in classic EXIF",
+                                entry.tag_id
+                            ));
+                            return Ok(None);
+                        }
+                    };
+                    self.endian.write_i32(&mut converted, value);
+                }
+                PreserveTiffValueEntry {
+                    tag_id: entry.tag_id,
+                    type_id: 9,
+                    count: entry.count,
+                    value: converted,
+                }
+            }
+            _ => {
+                warnings.push(format!(
+                    "omitting BigTIFF tag 0x{:04X}: unsupported TIFF field type {}",
+                    entry.tag_id, entry.type_id
+                ));
+                return Ok(None);
+            }
         };
 
-        let exif_offset = if let Some(exif) = self.exif.as_mut() {
-            if let Some(interop_offset) = interop_offset {
-                exif.set_pointer_entry(TIFF_INTEROP_IFD_POINTER_TAG, interop_offset, self.endian);
-            }
-            let offset = align_offset(append_offset);
-            if self.bytes.len() < offset as usize {
-                self.bytes.resize(offset as usize, 0);
-            }
-            let encoded = exif.encode(self.endian, offset, 0)?;
-            append_offset = checked_next_offset(offset, encoded.len())?;
-            self.bytes.extend_from_slice(&encoded);
-            Some(offset)
-        } else {
-            None
-        };
+        Ok(Some(converted))
+    }
 
-        let gps_offset = if let Some(gps) = self.gps.as_ref() {
-            let offset = align_offset(append_offset);
-            if self.bytes.len() < offset as usize {
-                self.bytes.resize(offset as usize, 0);
-            }
-            let encoded = gps.encode(self.endian, offset, 0)?;
-            append_offset = checked_next_offset(offset, encoded.len())?;
-            self.bytes.extend_from_slice(&encoded);
-            Some(offset)
-        } else {
-            None
-        };
-
-        if let Some(exif_offset) = exif_offset {
-            self.ifd0
-                .set_pointer_entry(TIFF_EXIF_IFD_POINTER_TAG, exif_offset, self.endian);
-        }
-        if let Some(gps_offset) = gps_offset {
-            self.ifd0
-                .set_pointer_entry(TIFF_GPS_IFD_POINTER_TAG, gps_offset, self.endian);
+    fn classic_value_entry_from_value(
+        &self,
+        entry: &PreserveTiffValueEntry,
+        warnings: &mut Vec<String>,
+    ) -> Option<PreserveTiffValueEntry> {
+        if u32::try_from(entry.count).is_err() {
+            warnings.push(format!(
+                "omitting BigTIFF tag 0x{:04X}: component count does not fit classic EXIF",
+                entry.tag_id
+            ));
+            return None;
         }
 
-        let ifd0_offset = align_offset(append_offset);
-        if self.bytes.len() < ifd0_offset as usize {
-            self.bytes.resize(ifd0_offset as usize, 0);
+        match entry.type_id {
+            1 | 2 | 3 | 4 | 5 | 6 | 7 | 8 | 9 | 10 | 11 | 12 => Some(entry.clone()),
+            13 => Some(PreserveTiffValueEntry {
+                tag_id: entry.tag_id,
+                type_id: 4,
+                count: entry.count,
+                value: entry.value.clone(),
+            }),
+            _ => {
+                warnings.push(format!(
+                    "omitting BigTIFF tag 0x{:04X}: unsupported TIFF field type {}",
+                    entry.tag_id, entry.type_id
+                ));
+                None
+            }
         }
-        let encoded_ifd0 = self
-            .ifd0
-            .encode(self.endian, ifd0_offset, self.ifd0.next_ifd_offset)?;
-        self.bytes.extend_from_slice(&encoded_ifd0);
-        self.endian.write_u32_at(&mut self.bytes, 4, ifd0_offset)?;
+    }
 
-        fs::write(path, &self.bytes)
-            .map_err(|error| format!("failed to write {}: {error}", path.display()))
+    fn raw_entry_value_bytes(&self, entry: &PreserveTiffRawEntry) -> Result<Vec<u8>, String> {
+        let component_size = tiff_type_size(entry.type_id)
+            .ok_or_else(|| format!("unsupported TIFF field type {}", entry.type_id))?;
+        let byte_count_u64 = entry
+            .count
+            .checked_mul(component_size)
+            .ok_or_else(|| format!("TIFF tag 0x{:04X} byte count overflow", entry.tag_id))?;
+        let byte_count = usize::try_from(byte_count_u64)
+            .map_err(|_| format!("TIFF tag 0x{:04X} is too large", entry.tag_id))?;
+
+        if byte_count <= entry.source_layout.value_slot_size() {
+            return entry
+                .value_or_offset
+                .get(..byte_count)
+                .map(|value| value.to_vec())
+                .ok_or_else(|| "TIFF inline value exceeded entry slot".to_string());
+        }
+
+        let offset = entry
+            .source_layout
+            .read_offset_from_slot(self.endian, &entry.value_or_offset)?;
+        let start = usize::try_from(offset).map_err(|_| {
+            format!(
+                "TIFF tag 0x{:04X} value offset does not fit this platform",
+                entry.tag_id
+            )
+        })?;
+        let end = start
+            .checked_add(byte_count)
+            .ok_or_else(|| format!("TIFF tag 0x{:04X} value range overflow", entry.tag_id))?;
+        self.bytes
+            .get(start..end)
+            .map(|value| value.to_vec())
+            .ok_or_else(|| {
+                format!(
+                    "TIFF tag 0x{:04X} value extends past end of file",
+                    entry.tag_id
+                )
+            })
+    }
+}
+
+#[derive(Debug, Clone)]
+struct PreserveTiffGenericIfd {
+    ifd: PreserveTiffIfd,
+    exif: Option<PreserveTiffIfd>,
+    gps: Option<PreserveTiffIfd>,
+    interop: Option<PreserveTiffIfd>,
+}
+
+impl PreserveTiffGenericIfd {
+    fn empty() -> Self {
+        Self {
+            ifd: PreserveTiffIfd::empty(),
+            exif: None,
+            gps: None,
+            interop: None,
+        }
     }
 }
 
 #[derive(Debug, Clone)]
 struct PreserveTiffIfd {
     entries: Vec<PreserveTiffWriteEntry>,
-    next_ifd_offset: u32,
+    next_ifd_offset: u64,
 }
 
 impl PreserveTiffIfd {
@@ -7016,24 +7553,30 @@ impl PreserveTiffIfd {
         }
     }
 
-    fn read(bytes: &[u8], endian: PreserveTiffEndian, offset: u32) -> Result<Self, String> {
+    fn read(
+        bytes: &[u8],
+        endian: PreserveTiffEndian,
+        layout: PreserveTiffLayout,
+        offset: u64,
+    ) -> Result<Self, String> {
         let offset = usize::try_from(offset).map_err(|_| "invalid TIFF IFD offset".to_string())?;
         if offset == 0 {
             return Err("TIFF IFD offset is zero".to_string());
         }
-        let count = usize::from(endian.read_u16_at(bytes, offset)?);
+        let count = usize::try_from(layout.read_entry_count_at(bytes, endian, offset)?)
+            .map_err(|_| "TIFF IFD has too many entries".to_string())?;
         let entries_start = offset
-            .checked_add(2)
+            .checked_add(layout.entry_count_size())
             .ok_or_else(|| "TIFF IFD offset overflow".to_string())?;
         let entries_len = count
-            .checked_mul(12)
+            .checked_mul(layout.entry_size())
             .ok_or_else(|| "TIFF IFD entry count overflow".to_string())?;
         let entries_end = entries_start
             .checked_add(entries_len)
             .ok_or_else(|| "TIFF IFD entry table overflow".to_string())?;
         let next_offset_position = entries_end;
         if next_offset_position
-            .checked_add(4)
+            .checked_add(layout.offset_size())
             .is_none_or(|end| end > bytes.len())
         {
             return Err("TIFF IFD extends past end of file".to_string());
@@ -7041,45 +7584,77 @@ impl PreserveTiffIfd {
 
         let mut entries = Vec::with_capacity(count);
         for index in 0..count {
-            let entry_offset = entries_start + index * 12;
+            let entry_offset = entries_start + index * layout.entry_size();
+            let value_offset = entry_offset + 4 + layout.component_count_size();
+            let value_end = value_offset + layout.value_slot_size();
             entries.push(PreserveTiffWriteEntry::Raw(PreserveTiffRawEntry {
                 tag_id: endian.read_u16_at(bytes, entry_offset)?,
                 type_id: endian.read_u16_at(bytes, entry_offset + 2)?,
-                count: endian.read_u32_at(bytes, entry_offset + 4)?,
-                value_or_offset: bytes[entry_offset + 8..entry_offset + 12]
-                    .try_into()
-                    .expect("TIFF entry value should be four bytes"),
+                count: layout.read_component_count_at(bytes, endian, entry_offset + 4)?,
+                value_or_offset: bytes
+                    .get(value_offset..value_end)
+                    .ok_or_else(|| "TIFF entry extends past end of file".to_string())?
+                    .to_vec(),
+                source_layout: layout,
             }));
         }
 
         Ok(Self {
             entries,
-            next_ifd_offset: endian.read_u32_at(bytes, next_offset_position)?,
+            next_ifd_offset: layout.read_offset_at(bytes, endian, next_offset_position)?,
         })
     }
 
     fn read_child(
         bytes: &[u8],
         endian: PreserveTiffEndian,
+        layout: PreserveTiffLayout,
         parent: &Self,
         pointer_tag: u16,
     ) -> Result<Option<Self>, String> {
-        let Some(offset) = parent.pointer_offset(pointer_tag, endian) else {
+        let Some(offset) = parent.pointer_offset(pointer_tag, endian, layout) else {
             return Ok(None);
         };
         if offset == 0 {
             return Ok(None);
         }
-        Self::read(bytes, endian, offset).map(Some)
+        match Self::read(bytes, endian, layout, offset) {
+            Ok(ifd) => Ok(Some(ifd)),
+            Err(primary_error) => {
+                let alternate_layout = layout.alternate();
+                if alternate_layout == layout {
+                    return Err(primary_error);
+                }
+                Self::read(bytes, endian, alternate_layout, offset)
+                    .map(Some)
+                    .map_err(|_| primary_error)
+            }
+        }
     }
 
-    fn pointer_offset(&self, pointer_tag: u16, endian: PreserveTiffEndian) -> Option<u32> {
+    fn pointer_offset(
+        &self,
+        pointer_tag: u16,
+        endian: PreserveTiffEndian,
+        layout: PreserveTiffLayout,
+    ) -> Option<u64> {
         self.entries.iter().find_map(|entry| {
             let PreserveTiffWriteEntry::Raw(entry) = entry else {
                 return None;
             };
             if entry.tag_id == pointer_tag && entry.count == 1 {
-                Some(endian.read_u32_inline(&entry.value_or_offset))
+                match entry.type_id {
+                    16 | 18 => endian.read_u64_from_slice(&entry.value_or_offset).ok(),
+                    _ => endian
+                        .read_u32_from_slice(&entry.value_or_offset)
+                        .map(u64::from)
+                        .ok()
+                        .or_else(|| {
+                            layout
+                                .read_offset_from_slot(endian, &entry.value_or_offset)
+                                .ok()
+                        }),
+                }
             } else {
                 None
             }
@@ -7091,14 +7666,25 @@ impl PreserveTiffIfd {
         self.entries.push(PreserveTiffWriteEntry::Value(entry));
     }
 
-    fn set_pointer_entry(&mut self, tag_id: u16, offset: u32, endian: PreserveTiffEndian) {
+    fn set_pointer_entry(
+        &mut self,
+        tag_id: u16,
+        offset: u64,
+        endian: PreserveTiffEndian,
+        layout: PreserveTiffLayout,
+    ) {
         self.remove_tag(tag_id);
         let mut value = Vec::new();
-        endian.write_u32(&mut value, offset);
+        if layout.is_bigtiff() {
+            endian.write_u64(&mut value, offset);
+        } else {
+            let offset = u32::try_from(offset).expect("classic TIFF pointer offset should fit u32");
+            endian.write_u32(&mut value, offset);
+        }
         self.entries
             .push(PreserveTiffWriteEntry::Value(PreserveTiffValueEntry {
                 tag_id,
-                type_id: 4,
+                type_id: if layout.is_bigtiff() { 18 } else { 4 },
                 count: 1,
                 value,
             }));
@@ -7108,27 +7694,32 @@ impl PreserveTiffIfd {
         self.entries.retain(|entry| entry.tag_id() != tag_id);
     }
 
+    fn retain_tags(&mut self, tag_ids: &[u16]) {
+        self.entries
+            .retain(|entry| tag_ids.contains(&entry.tag_id()));
+    }
+
     fn encode(
         &self,
         endian: PreserveTiffEndian,
-        offset: u32,
-        next_ifd_offset: u32,
+        layout: PreserveTiffLayout,
+        offset: u64,
+        next_ifd_offset: u64,
     ) -> Result<Vec<u8>, String> {
         let mut entries = self.entries.clone();
         entries.sort_by_key(PreserveTiffWriteEntry::tag_id);
-        let entry_count = u16::try_from(entries.len())
-            .map_err(|_| "TIFF IFD has too many entries".to_string())?;
-        let fixed_len = 2usize
+        let fixed_len = layout
+            .entry_count_size()
             .checked_add(
                 entries
                     .len()
-                    .checked_mul(12)
+                    .checked_mul(layout.entry_size())
                     .ok_or_else(|| "TIFF IFD entry count overflow while encoding".to_string())?,
             )
-            .and_then(|len| len.checked_add(4))
+            .and_then(|len| len.checked_add(layout.offset_size()))
             .ok_or_else(|| "TIFF IFD fixed area overflow while encoding".to_string())?;
         let mut encoded = Vec::with_capacity(fixed_len);
-        endian.write_u16(&mut encoded, entry_count);
+        layout.write_entry_count(&mut encoded, endian, entries.len())?;
         let mut data_area = Vec::new();
         let mut data_offset = checked_add_offset(offset, fixed_len)?;
 
@@ -7137,31 +7728,34 @@ impl PreserveTiffIfd {
                 PreserveTiffWriteEntry::Raw(entry) => {
                     endian.write_u16(&mut encoded, entry.tag_id);
                     endian.write_u16(&mut encoded, entry.type_id);
-                    endian.write_u32(&mut encoded, entry.count);
-                    encoded.extend_from_slice(&entry.value_or_offset);
+                    layout.write_component_count(&mut encoded, endian, entry.count)?;
+                    let mut value_or_offset = entry.value_or_offset;
+                    value_or_offset.resize(layout.value_slot_size(), 0);
+                    encoded.extend_from_slice(&value_or_offset[..layout.value_slot_size()]);
                 }
                 PreserveTiffWriteEntry::Value(entry) => {
                     endian.write_u16(&mut encoded, entry.tag_id);
                     endian.write_u16(&mut encoded, entry.type_id);
-                    endian.write_u32(&mut encoded, entry.count);
+                    layout.write_component_count(&mut encoded, endian, entry.count)?;
                     let byte_count = usize::try_from(
-                        u64::from(entry.count)
-                            .checked_mul(u64::from(entry.bytes_per_component()))
+                        entry
+                            .count
+                            .checked_mul(entry.bytes_per_component())
                             .ok_or_else(|| {
                                 format!("TIFF tag 0x{:04X} byte count overflow", entry.tag_id)
                             })?,
                     )
                     .map_err(|_| format!("TIFF tag 0x{:04X} is too large", entry.tag_id))?;
-                    let value = entry.padded_value(byte_count);
-                    if byte_count <= 4 {
+                    let value = entry.padded_value(byte_count, layout.value_slot_size());
+                    if byte_count <= layout.value_slot_size() {
                         encoded.extend_from_slice(&value);
                     } else {
-                        let aligned_offset = align_offset(data_offset);
+                        let aligned_offset = align_offset(data_offset, layout);
                         let padding = usize::try_from(aligned_offset - data_offset)
                             .expect("alignment padding should fit usize");
                         data_area.resize(data_area.len() + padding, 0);
                         data_offset = aligned_offset;
-                        endian.write_u32(&mut encoded, data_offset);
+                        layout.write_offset(&mut encoded, endian, data_offset)?;
                         data_area.extend_from_slice(&value);
                         data_offset = checked_add_offset(data_offset, value.len())?;
                     }
@@ -7169,7 +7763,7 @@ impl PreserveTiffIfd {
             }
         }
 
-        endian.write_u32(&mut encoded, next_ifd_offset);
+        layout.write_offset(&mut encoded, endian, next_ifd_offset)?;
         encoded.extend_from_slice(&data_area);
         Ok(encoded)
     }
@@ -7194,15 +7788,16 @@ impl PreserveTiffWriteEntry {
 struct PreserveTiffRawEntry {
     tag_id: u16,
     type_id: u16,
-    count: u32,
-    value_or_offset: [u8; 4],
+    count: u64,
+    value_or_offset: Vec<u8>,
+    source_layout: PreserveTiffLayout,
 }
 
 #[derive(Debug, Clone)]
 struct PreserveTiffValueEntry {
     tag_id: u16,
     type_id: u16,
-    count: u32,
+    count: u64,
     value: Vec<u8>,
 }
 
@@ -7211,25 +7806,244 @@ impl PreserveTiffValueEntry {
         Self {
             tag_id: tag.as_u16(),
             type_id: tag.format().as_u16(),
-            count: tag.number_of_components(),
+            count: u64::from(tag.number_of_components()),
             value: tag.value_as_u8_vec(&endian.writable_endian()),
         }
     }
 
-    fn bytes_per_component(&self) -> u32 {
-        match self.type_id {
-            1 | 2 | 6 | 7 => 1,
-            3 | 8 => 2,
-            4 | 9 | 11 | 13 => 4,
-            5 | 10 | 12 => 8,
-            _ => 1,
+    fn bytes_per_component(&self) -> u64 {
+        tiff_type_size(self.type_id).unwrap_or(1)
+    }
+
+    fn padded_value(&self, byte_count: usize, value_slot_size: usize) -> Vec<u8> {
+        let mut value = self.value.clone();
+        value.resize(byte_count.max(value_slot_size), 0);
+        value
+    }
+}
+
+fn tiff_type_size(type_id: u16) -> Option<u64> {
+    match type_id {
+        1 | 2 | 6 | 7 => Some(1),
+        3 | 8 => Some(2),
+        4 | 9 | 11 | 13 => Some(4),
+        5 | 10 | 12 | 16 | 17 | 18 => Some(8),
+        _ => None,
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PreserveTiffLayout {
+    Classic,
+    Big,
+}
+
+impl PreserveTiffLayout {
+    fn from_magic(bytes: &[u8], endian: PreserveTiffEndian, magic: u16) -> Result<Self, String> {
+        match magic {
+            42 => {
+                if bytes.len() < 8 {
+                    Err("TIFF file is too short".to_string())
+                } else {
+                    Ok(Self::Classic)
+                }
+            }
+            43 => {
+                if bytes.len() < 16 {
+                    return Err("BigTIFF file is too short".to_string());
+                }
+                let offset_size = endian.read_u16_at(bytes, 4)?;
+                let reserved = endian.read_u16_at(bytes, 6)?;
+                if offset_size != 8 || reserved != 0 {
+                    return Err(format!(
+                        "unsupported BigTIFF header: offset size {offset_size}, reserved {reserved}"
+                    ));
+                }
+                Ok(Self::Big)
+            }
+            _ => Err(format!("unsupported TIFF magic number {magic}")),
         }
     }
 
-    fn padded_value(&self, byte_count: usize) -> Vec<u8> {
-        let mut value = self.value.clone();
-        value.resize(byte_count.max(4), 0);
-        value
+    fn is_bigtiff(self) -> bool {
+        matches!(self, Self::Big)
+    }
+
+    fn alternate(self) -> Self {
+        match self {
+            Self::Classic => Self::Big,
+            Self::Big => Self::Classic,
+        }
+    }
+
+    fn first_ifd_offset_position(self) -> usize {
+        match self {
+            Self::Classic => 4,
+            Self::Big => 8,
+        }
+    }
+
+    fn entry_count_size(self) -> usize {
+        match self {
+            Self::Classic => 2,
+            Self::Big => 8,
+        }
+    }
+
+    fn component_count_size(self) -> usize {
+        match self {
+            Self::Classic => 4,
+            Self::Big => 8,
+        }
+    }
+
+    fn value_slot_size(self) -> usize {
+        match self {
+            Self::Classic => 4,
+            Self::Big => 8,
+        }
+    }
+
+    fn offset_size(self) -> usize {
+        self.value_slot_size()
+    }
+
+    fn entry_size(self) -> usize {
+        4 + self.component_count_size() + self.value_slot_size()
+    }
+
+    fn alignment(self) -> u64 {
+        match self {
+            Self::Classic => 4,
+            Self::Big => 8,
+        }
+    }
+
+    fn read_first_ifd_offset(
+        self,
+        endian: PreserveTiffEndian,
+        bytes: &[u8],
+    ) -> Result<u64, String> {
+        self.read_offset_at(bytes, endian, self.first_ifd_offset_position())
+    }
+
+    fn read_entry_count_at(
+        self,
+        bytes: &[u8],
+        endian: PreserveTiffEndian,
+        offset: usize,
+    ) -> Result<u64, String> {
+        match self {
+            Self::Classic => endian.read_u16_at(bytes, offset).map(u64::from),
+            Self::Big => endian.read_u64_at(bytes, offset),
+        }
+    }
+
+    fn read_component_count_at(
+        self,
+        bytes: &[u8],
+        endian: PreserveTiffEndian,
+        offset: usize,
+    ) -> Result<u64, String> {
+        match self {
+            Self::Classic => endian.read_u32_at(bytes, offset).map(u64::from),
+            Self::Big => endian.read_u64_at(bytes, offset),
+        }
+    }
+
+    fn read_offset_at(
+        self,
+        bytes: &[u8],
+        endian: PreserveTiffEndian,
+        offset: usize,
+    ) -> Result<u64, String> {
+        match self {
+            Self::Classic => endian.read_u32_at(bytes, offset).map(u64::from),
+            Self::Big => endian.read_u64_at(bytes, offset),
+        }
+    }
+
+    fn read_offset_from_slot(
+        self,
+        endian: PreserveTiffEndian,
+        bytes: &[u8],
+    ) -> Result<u64, String> {
+        match self {
+            Self::Classic => endian.read_u32_from_slice(bytes).map(u64::from),
+            Self::Big => endian.read_u64_from_slice(bytes),
+        }
+    }
+
+    fn write_entry_count(
+        self,
+        output: &mut Vec<u8>,
+        endian: PreserveTiffEndian,
+        count: usize,
+    ) -> Result<(), String> {
+        match self {
+            Self::Classic => {
+                let count = u16::try_from(count)
+                    .map_err(|_| "TIFF IFD has too many entries".to_string())?;
+                endian.write_u16(output, count);
+            }
+            Self::Big => endian.write_u64(output, count as u64),
+        }
+        Ok(())
+    }
+
+    fn write_component_count(
+        self,
+        output: &mut Vec<u8>,
+        endian: PreserveTiffEndian,
+        count: u64,
+    ) -> Result<(), String> {
+        match self {
+            Self::Classic => {
+                let count = u32::try_from(count)
+                    .map_err(|_| "TIFF tag component count is too large".to_string())?;
+                endian.write_u32(output, count);
+            }
+            Self::Big => endian.write_u64(output, count),
+        }
+        Ok(())
+    }
+
+    fn write_offset(
+        self,
+        output: &mut Vec<u8>,
+        endian: PreserveTiffEndian,
+        offset: u64,
+    ) -> Result<(), String> {
+        output.extend_from_slice(&self.offset_bytes(endian, offset)?);
+        Ok(())
+    }
+
+    fn write_offset_at(
+        self,
+        output: &mut [u8],
+        endian: PreserveTiffEndian,
+        offset: usize,
+        value: u64,
+    ) -> Result<(), String> {
+        let bytes = self.offset_bytes(endian, value)?;
+        let destination = output
+            .get_mut(offset..offset + self.offset_size())
+            .ok_or_else(|| "TIFF write exceeded file length".to_string())?;
+        destination.copy_from_slice(&bytes);
+        Ok(())
+    }
+
+    fn offset_bytes(self, endian: PreserveTiffEndian, value: u64) -> Result<Vec<u8>, String> {
+        let mut bytes = Vec::new();
+        match self {
+            Self::Classic => {
+                let value = u32::try_from(value)
+                    .map_err(|_| "TIFF file is too large for classic TIFF offsets".to_string())?;
+                endian.write_u32(&mut bytes, value);
+            }
+            Self::Big => endian.write_u64(&mut bytes, value),
+        }
+        Ok(bytes)
     }
 }
 
@@ -7269,7 +8083,7 @@ impl PreserveTiffEndian {
         let bytes = bytes
             .get(offset..offset + 4)
             .ok_or_else(|| "TIFF read exceeded file length".to_string())?;
-        Ok(self.read_u32_inline(bytes.try_into().expect("slice is four bytes")))
+        self.read_u32_from_slice(bytes)
     }
 
     fn read_u32_inline(self, bytes: &[u8; 4]) -> u32 {
@@ -7277,6 +8091,40 @@ impl PreserveTiffEndian {
             Self::Little => u32::from_le_bytes(*bytes),
             Self::Big => u32::from_be_bytes(*bytes),
         }
+    }
+
+    fn read_u32_from_slice(self, bytes: &[u8]) -> Result<u32, String> {
+        let bytes = bytes
+            .get(..4)
+            .ok_or_else(|| "TIFF read exceeded file length".to_string())?;
+        Ok(self.read_u32_inline(bytes.try_into().expect("slice is four bytes")))
+    }
+
+    fn read_u64_at(self, bytes: &[u8], offset: usize) -> Result<u64, String> {
+        let bytes = bytes
+            .get(offset..offset + 8)
+            .ok_or_else(|| "TIFF read exceeded file length".to_string())?;
+        self.read_u64_from_slice(bytes)
+    }
+
+    fn read_u64_from_slice(self, bytes: &[u8]) -> Result<u64, String> {
+        let bytes = bytes
+            .get(..8)
+            .ok_or_else(|| "TIFF read exceeded file length".to_string())?;
+        Ok(match self {
+            Self::Little => u64::from_le_bytes(bytes.try_into().expect("slice is eight bytes")),
+            Self::Big => u64::from_be_bytes(bytes.try_into().expect("slice is eight bytes")),
+        })
+    }
+
+    fn read_i64_from_slice(self, bytes: &[u8]) -> Result<i64, String> {
+        let bytes = bytes
+            .get(..8)
+            .ok_or_else(|| "TIFF read exceeded file length".to_string())?;
+        Ok(match self {
+            Self::Little => i64::from_le_bytes(bytes.try_into().expect("slice is eight bytes")),
+            Self::Big => i64::from_be_bytes(bytes.try_into().expect("slice is eight bytes")),
+        })
     }
 
     fn write_u16(self, output: &mut Vec<u8>, value: u16) {
@@ -7293,48 +8141,72 @@ impl PreserveTiffEndian {
         });
     }
 
-    fn write_u32_at(self, output: &mut [u8], offset: usize, value: u32) -> Result<(), String> {
-        let bytes = match self {
+    fn write_i32(self, output: &mut Vec<u8>, value: i32) {
+        output.extend_from_slice(&match self {
             Self::Little => value.to_le_bytes(),
             Self::Big => value.to_be_bytes(),
-        };
-        let destination = output
-            .get_mut(offset..offset + 4)
-            .ok_or_else(|| "TIFF write exceeded file length".to_string())?;
-        destination.copy_from_slice(&bytes);
-        Ok(())
+        });
+    }
+
+    fn write_u64(self, output: &mut Vec<u8>, value: u64) {
+        output.extend_from_slice(&match self {
+            Self::Little => value.to_le_bytes(),
+            Self::Big => value.to_be_bytes(),
+        });
     }
 }
 
-fn align_offset(offset: u32) -> u32 {
-    offset + ((4 - offset % 4) % 4)
+fn append_encoded_ifd_with_base(
+    output: &mut Vec<u8>,
+    base_offset: u64,
+    cursor: &mut u64,
+    layout: PreserveTiffLayout,
+    endian: PreserveTiffEndian,
+    ifd: &PreserveTiffIfd,
+    next_ifd_offset: u64,
+) -> Result<u64, String> {
+    let aligned_offset = align_offset(*cursor, layout);
+    let relative_len = usize::try_from(
+        aligned_offset
+            .checked_sub(base_offset)
+            .ok_or_else(|| "TIFF append offset underflow".to_string())?,
+    )
+    .map_err(|_| "TIFF append data is too large".to_string())?;
+    if output.len() < relative_len {
+        output.resize(relative_len, 0);
+    }
+    let encoded = ifd.encode(endian, layout, aligned_offset, next_ifd_offset)?;
+    output.extend_from_slice(&encoded);
+    *cursor = checked_add_offset(aligned_offset, encoded.len())?;
+    Ok(aligned_offset)
 }
 
-fn checked_next_offset(offset: u32, length: usize) -> Result<u32, String> {
-    checked_add_offset(offset, length).map(align_offset)
+fn align_offset(offset: u64, layout: PreserveTiffLayout) -> u64 {
+    let alignment = layout.alignment();
+    offset + ((alignment - offset % alignment) % alignment)
 }
 
-fn checked_add_offset(offset: u32, length: usize) -> Result<u32, String> {
-    let length = u32::try_from(length).map_err(|_| "TIFF encoded data is too large".to_string())?;
+fn checked_add_offset(offset: u64, length: usize) -> Result<u64, String> {
+    let length = u64::try_from(length).map_err(|_| "TIFF encoded data is too large".to_string())?;
     offset
         .checked_add(length)
         .ok_or_else(|| "TIFF offset overflow".to_string())
 }
 
 #[derive(Debug, Clone)]
-struct WriteSafetySnapshot {
-    file_bytes: Vec<u8>,
-    fields: Vec<ExifFieldSnapshot>,
+enum WriteSafetySnapshot {
+    Full {
+        file_bytes: Vec<u8>,
+        fields: Vec<ExifFieldSnapshot>,
+    },
+    TiffAppend {
+        tiff: TiffAppendSafetySnapshot,
+        fields: Vec<ExifFieldSnapshot>,
+    },
 }
 
 impl WriteSafetySnapshot {
     fn from_image(image: &Path, strip_mode: Option<&StripMode>) -> Result<Self, String> {
-        let file_bytes = fs::read(image).map_err(|error| {
-            format!(
-                "failed to snapshot {} before write: {error}",
-                image.display()
-            )
-        })?;
         let metadata = read_metadata(image)
             .map_err(|error| format!("failed to read EXIF metadata before write: {error}"))?;
         let is_tiff = is_tiff_image(image);
@@ -7349,7 +8221,20 @@ impl WriteSafetySnapshot {
             })
             .collect();
 
-        Ok(Self { file_bytes, fields })
+        if is_bigtiff_image(image) {
+            return Ok(Self::TiffAppend {
+                tiff: TiffAppendSafetySnapshot::from_image(image)?,
+                fields,
+            });
+        }
+
+        let file_bytes = fs::read(image).map_err(|error| {
+            format!(
+                "failed to snapshot {} before write: {error}",
+                image.display()
+            )
+        })?;
+        Ok(Self::Full { file_bytes, fields })
     }
 
     fn verify_or_restore(
@@ -7360,9 +8245,14 @@ impl WriteSafetySnapshot {
         match self.verify(image, allowed_write_keys) {
             Ok(()) => Ok(()),
             Err(error) => {
-                let restore_result = fs::write(image, &self.file_bytes).map_err(|restore_error| {
-                    format!("{error}; failed to restore original file: {restore_error}")
-                });
+                let restore_result = match self {
+                    Self::Full { file_bytes, .. } => {
+                        fs::write(image, file_bytes).map_err(|restore_error| {
+                            format!("{error}; failed to restore original file: {restore_error}")
+                        })
+                    }
+                    Self::TiffAppend { tiff, .. } => tiff.restore(image, &error),
+                };
                 restore_result.and(Err(error))
             }
         }
@@ -7377,7 +8267,7 @@ impl WriteSafetySnapshot {
             .map(ExifFieldIdentity::from_field)
             .collect::<HashSet<_>>();
         let mut missing = self
-            .fields
+            .fields()
             .iter()
             .filter(|field| {
                 !field.removal_allowed
@@ -7397,6 +8287,72 @@ impl WriteSafetySnapshot {
                 missing.join(", ")
             ))
         }
+    }
+
+    fn fields(&self) -> &[ExifFieldSnapshot] {
+        match self {
+            Self::Full { fields, .. } | Self::TiffAppend { fields, .. } => fields,
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+struct TiffAppendSafetySnapshot {
+    endian: PreserveTiffEndian,
+    layout: PreserveTiffLayout,
+    original_first_ifd_offset: u64,
+    original_len: u64,
+}
+
+impl TiffAppendSafetySnapshot {
+    fn from_image(image: &Path) -> Result<Self, String> {
+        let signature = read_file_signature(image)
+            .ok_or_else(|| format!("failed to read {} TIFF header", image.display()))?;
+        let endian = PreserveTiffEndian::from_header(&signature)?;
+        let magic = endian.read_u16_at(&signature, 2)?;
+        let layout = PreserveTiffLayout::from_magic(&signature, endian, magic)?;
+        let original_first_ifd_offset = layout.read_first_ifd_offset(endian, &signature)?;
+        let original_len = fs::metadata(image)
+            .map_err(|error| format!("failed to read {} metadata: {error}", image.display()))?
+            .len();
+
+        Ok(Self {
+            endian,
+            layout,
+            original_first_ifd_offset,
+            original_len,
+        })
+    }
+
+    fn restore(&self, image: &Path, error: &str) -> Result<(), String> {
+        let mut file = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(image)
+            .map_err(|restore_error| {
+                format!("{error}; failed to open original file for restore: {restore_error}")
+            })?;
+        file.seek(SeekFrom::Start(
+            u64::try_from(self.layout.first_ifd_offset_position())
+                .expect("TIFF header offset position should fit u64"),
+        ))
+        .map_err(|restore_error| {
+            format!("{error}; failed to seek original TIFF header: {restore_error}")
+        })?;
+        file.write_all(
+            &self
+                .layout
+                .offset_bytes(self.endian, self.original_first_ifd_offset)
+                .map_err(|restore_error| {
+                    format!("{error}; failed to encode original TIFF offset: {restore_error}")
+                })?,
+        )
+        .map_err(|restore_error| {
+            format!("{error}; failed to restore original TIFF header: {restore_error}")
+        })?;
+        file.set_len(self.original_len).map_err(|restore_error| {
+            format!("{error}; failed to truncate appended TIFF metadata: {restore_error}")
+        })
     }
 }
 
@@ -9677,7 +10633,6 @@ mod tests {
         colored::control::set_override(true);
 
         let preview = read_preview(&image);
-        colored::control::set_override(false);
         let lines = preview
             .as_lines()
             .expect("read preview should render styled lines");
@@ -11170,19 +12125,224 @@ mod tests {
     }
 
     #[test]
-    fn tiff_preserve_writer_rejects_bigtiff() {
-        let directory = temporary_test_directory("write-bigtiff-unsupported");
+    fn file_kind_detects_bigtiff_signatures_and_extensions() {
+        assert_eq!(
+            file_kind_from_signature(b"II+\0\x08\0\0\0\x10\0\0\0\0\0\0\0"),
+            Some(("TIFF", "tif", "image/tiff"))
+        );
+        assert_eq!(
+            file_kind_from_signature(b"MM\0+\0\x08\0\0\0\0\0\0\0\0\0\x10"),
+            Some(("TIFF", "tif", "image/tiff"))
+        );
+        assert_eq!(
+            file_kind_from_extension(Path::new("image.btf")),
+            Some(("TIFF", "tif", "image/tiff"))
+        );
+    }
+
+    #[test]
+    fn read_bigtiff_metadata_from_synthetic_fixture() {
+        let directory = temporary_test_directory("read-bigtiff");
         let image = directory.join("image.tif");
-        std::fs::write(
-            &image,
-            [b'I', b'I', b'+', 0, 8, 0, 0, 0, 16, 0, 0, 0, 0, 0, 0, 0],
-        )
-        .expect("synthetic BigTIFF header should be written");
+        write_synthetic_bigtiff(&image, None);
 
-        let error = tiff_preserve_write_tags(&image, &[WritableExifTag::Make("Nikon".to_string())])
-            .expect_err("BigTIFF should be rejected");
+        let metadata = read_metadata(&image).expect("BigTIFF metadata should read");
+        let names = metadata
+            .exif
+            .fields()
+            .map(|field| field.tag.to_string())
+            .collect::<HashSet<_>>();
 
-        assert!(error.contains("BigTIFF is not supported"));
+        assert!(metadata.warnings.is_empty(), "{:?}", metadata.warnings);
+        assert!(names.contains("Make"));
+        assert!(names.contains("Model"));
+        assert!(names.contains("DateTimeOriginal"));
+        assert_eq!(
+            exif_ascii_field_value(&image, Tag::Make).as_deref(),
+            Some("OriginalMake")
+        );
+        assert_eq!(
+            exif_ascii_field_value(&image, Tag::DateTimeOriginal).as_deref(),
+            Some("2026:06:15 12:00:00")
+        );
+
+        let _ = std::fs::remove_dir_all(directory);
+    }
+
+    #[test]
+    fn read_bigtiff_metadata_with_classic_exif_child_ifd() {
+        let directory = temporary_test_directory("read-bigtiff-classic-exif-child");
+        let image = directory.join("image.tif");
+        write_synthetic_bigtiff_with_classic_exif_child(&image);
+
+        let metadata = read_metadata(&image).expect("BigTIFF metadata should read");
+        let names = metadata
+            .exif
+            .fields()
+            .map(|field| field.tag.to_string())
+            .collect::<HashSet<_>>();
+
+        assert!(names.contains("Make"));
+        assert!(names.contains("DateTimeOriginal"));
+        assert_eq!(
+            exif_ascii_field_value(&image, Tag::DateTimeOriginal).as_deref(),
+            Some("2026:06:29 10:30:00")
+        );
+
+        let _ = std::fs::remove_dir_all(directory);
+    }
+
+    #[test]
+    fn write_bigtiff_preserves_header_and_image_offsets() {
+        let directory = temporary_test_directory("write-bigtiff");
+        let image = directory.join("image.tif");
+        let offsets = write_synthetic_bigtiff(&image, None);
+        let args = default_write_args();
+        let tags = vec![
+            WriteTag {
+                name: "Model".to_string(),
+                value: YamlValue::String("Big Fallback Model".to_string()),
+            },
+            WriteTag {
+                name: "DateTimeOriginal".to_string(),
+                value: YamlValue::String("2026-06-16".to_string()),
+            },
+            WriteTag {
+                name: "Roll".to_string(),
+                value: YamlValue::String("7".to_string()),
+            },
+        ];
+
+        let result = apply_tags_to_image(&image, &tags, false, &args, None);
+
+        assert!(result.errors.is_empty(), "{:?}", result.errors);
+        assert_eq!(result.written, 3);
+        assert_eq!(
+            exif_ascii_field_value(&image, Tag::Model).as_deref(),
+            Some("Big Fallback Model")
+        );
+        assert!(exif_tag_names(&image).contains("DateTimeOriginal"));
+        assert_eq!(
+            custom_tags_from_exif(&read_metadata(&image).unwrap().exif).len(),
+            1
+        );
+        let bytes = std::fs::read(&image).expect("BigTIFF should be readable");
+        assert_eq!(&bytes[..4], b"II+\0");
+        assert_eq!(&bytes[4..8], &[8, 0, 0, 0]);
+        assert_eq!(
+            bigtiff_ifd0_entry_type(&image, TIFF_EXIF_IFD_POINTER_TAG),
+            18
+        );
+        assert_eq!(
+            bigtiff_ifd0_u64_entry_value(&image, 0x0111),
+            offsets.pixel_offset
+        );
+
+        let _ = std::fs::remove_dir_all(directory);
+    }
+
+    #[test]
+    fn write_bigtiff_no_overwrite_uses_readable_metadata() {
+        let directory = temporary_test_directory("write-bigtiff-no-overwrite");
+        let image = directory.join("image.tif");
+        write_synthetic_bigtiff(&image, None);
+        let args = WriteArgs {
+            no_overwrite: true,
+            ..default_write_args()
+        };
+        let tags = vec![WriteTag {
+            name: "Make".to_string(),
+            value: YamlValue::String("New Make".to_string()),
+        }];
+
+        let result = apply_tags_to_image(&image, &tags, false, &args, None);
+
+        assert!(result.errors.is_empty(), "{:?}", result.errors);
+        assert_eq!(result.written, 0);
+        assert_eq!(result.skipped, vec!["Make already exists"]);
+        assert_eq!(
+            exif_ascii_field_value(&image, Tag::Make).as_deref(),
+            Some("OriginalMake")
+        );
+
+        let _ = std::fs::remove_dir_all(directory);
+    }
+
+    #[test]
+    fn strip_selective_bigtiff_uses_preserving_fallback() {
+        let directory = temporary_test_directory("strip-selective-bigtiff");
+        let image = directory.join("image.tif");
+        let offsets = write_synthetic_bigtiff(&image, None);
+        let mode = StripMode::remove(
+            TagSelectorSet::from_values(&["Model".to_string()]).expect("selector should parse"),
+        );
+
+        let result = strip_metadata_from_image(&image, false, true, &mode);
+
+        assert!(result.errors.is_empty(), "{:?}", result.errors);
+        assert!(result.stripped);
+        assert!(result.verified);
+        let names = exif_tag_names(&image);
+        assert!(names.contains("Make"));
+        assert!(!names.contains("Model"));
+        assert_eq!(
+            bigtiff_ifd0_u64_entry_value(&image, 0x0111),
+            offsets.pixel_offset
+        );
+
+        let _ = std::fs::remove_dir_all(directory);
+    }
+
+    #[test]
+    fn strip_full_bigtiff_preserves_structural_tags() {
+        let directory = temporary_test_directory("strip-full-bigtiff");
+        let image = directory.join("image.tif");
+        let offsets = write_synthetic_bigtiff(&image, None);
+
+        let result = strip_metadata_from_image(&image, false, true, &StripMode::all());
+
+        assert!(result.errors.is_empty(), "{:?}", result.errors);
+        assert!(result.stripped);
+        assert!(result.verified);
+        let ids = exif_tag_ids(&image);
+        let names = exif_tag_names(&image);
+        assert!(ids.contains(&0x0100));
+        assert!(ids.contains(&0x0111));
+        assert!(ids.contains(&0x0117));
+        assert!(!names.contains("Make"));
+        assert!(!names.contains("Model"));
+        assert!(!names.contains("DateTimeOriginal"));
+        assert_eq!(
+            bigtiff_ifd0_u64_entry_value(&image, 0x0111),
+            offsets.pixel_offset
+        );
+
+        let _ = std::fs::remove_dir_all(directory);
+    }
+
+    #[test]
+    fn read_bigtiff_warns_and_omits_unrepresentable_long8_values() {
+        let directory = temporary_test_directory("read-bigtiff-long8-warning");
+        let image = directory.join("image.tif");
+        write_synthetic_bigtiff(&image, Some(u64::from(u32::MAX) + 1));
+
+        let metadata = read_metadata(&image).expect("BigTIFF metadata should read");
+        let tag_ids = metadata
+            .exif
+            .fields()
+            .map(|field| field.tag.number())
+            .collect::<HashSet<_>>();
+
+        assert!(tag_ids.contains(&0x010f));
+        assert!(!tag_ids.contains(&0x0111));
+        assert!(
+            metadata
+                .warnings
+                .iter()
+                .any(|warning| warning.contains("64-bit value cannot be represented")),
+            "{:?}",
+            metadata.warnings
+        );
 
         let _ = std::fs::remove_dir_all(directory);
     }
@@ -13280,7 +14440,6 @@ frames:
             },
             ReadFormat::Pretty,
         );
-        colored::control::set_override(false);
         let plain_output = strip_ansi_codes(&output);
 
         assert!(plain_output.starts_with("file "));
@@ -13397,7 +14556,6 @@ frames:
         };
 
         let pretty = format_read_output(Path::new("image.tif"), &metadata, ReadFormat::Pretty);
-        colored::control::set_override(false);
         let plain_pretty = strip_ansi_codes(&pretty);
         let raw = strip_ansi_codes(&format_read_output(
             Path::new("image.tif"),
@@ -13555,7 +14713,6 @@ frames:
         };
 
         let output = format_read_output(Path::new("image.tif"), &metadata, ReadFormat::Pretty);
-        colored::control::set_override(false);
         let expected = format!("\u{1b}[94mcamera {}\u{1b}[0m", "─".repeat(43));
 
         assert_eq!(output.lines().next(), Some(expected.as_str()));
@@ -13861,7 +15018,6 @@ frames:
         let metadata = test_gps_metadata();
 
         let output = format_read_output(Path::new("image.jpg"), &metadata, ReadFormat::Pretty);
-        colored::control::set_override(false);
         let plain_output = strip_ansi_codes(&output);
 
         assert!(plain_output.contains("gps "));
@@ -14231,16 +15387,31 @@ frames:
         tiff_ifd0_raw_entry(image, tag_id).type_id
     }
 
+    fn bigtiff_ifd0_entry_type(image: &Path, tag_id: u16) -> u16 {
+        tiff_ifd0_raw_entry(image, tag_id).type_id
+    }
+
     fn tiff_ifd0_u32_entry_value(image: &Path, tag_id: u16) -> u32 {
         let bytes = std::fs::read(image).expect("TIFF should be readable");
         let endian = PreserveTiffEndian::from_header(&bytes).expect("TIFF endian should parse");
-        endian.read_u32_inline(&tiff_ifd0_raw_entry(image, tag_id).value_or_offset)
+        endian
+            .read_u32_from_slice(&tiff_ifd0_raw_entry(image, tag_id).value_or_offset)
+            .expect("TIFF entry should contain a u32 value")
+    }
+
+    fn bigtiff_ifd0_u64_entry_value(image: &Path, tag_id: u16) -> u64 {
+        let bytes = std::fs::read(image).expect("BigTIFF should be readable");
+        let endian = PreserveTiffEndian::from_header(&bytes).expect("TIFF endian should parse");
+        endian
+            .read_u64_from_slice(&tiff_ifd0_raw_entry(image, tag_id).value_or_offset)
+            .expect("BigTIFF entry should contain a u64 value")
     }
 
     fn tiff_ifd0_raw_entry(image: &Path, tag_id: u16) -> PreserveTiffRawEntry {
         let file = PreserveTiffFile::read(image).expect("preserve TIFF parser should read image");
-        file.ifd0
+        file.ifd0()
             .entries
+            .clone()
             .into_iter()
             .find_map(|entry| match entry {
                 PreserveTiffWriteEntry::Raw(entry) if entry.tag_id == tag_id => Some(entry),
@@ -14385,6 +15556,190 @@ frames:
         sub_ifd_offset: u32,
     }
 
+    #[derive(Debug, Clone, Copy)]
+    struct SyntheticBigTiffOffsets {
+        pixel_offset: u64,
+    }
+
+    fn write_synthetic_bigtiff(
+        path: &Path,
+        strip_offset_override: Option<u64>,
+    ) -> SyntheticBigTiffOffsets {
+        let make = b"OriginalMake\0";
+        let model = b"OriginalModel\0";
+        let pixel_data = [0x10, 0x20, 0x30];
+
+        let ifd0_offset = 16u64;
+        let ifd0_entry_count = 14usize;
+        let ifd0_fixed_len = 8 + ifd0_entry_count * 20 + 8;
+        let ifd0_data_start = ifd0_offset + ifd0_fixed_len as u64;
+        let make_offset = align_offset(ifd0_data_start, PreserveTiffLayout::Big);
+        let model_offset = align_offset(make_offset + make.len() as u64, PreserveTiffLayout::Big);
+        let pixel_offset = align_offset(model_offset + model.len() as u64, PreserveTiffLayout::Big);
+        let exif_offset = align_offset(
+            pixel_offset + pixel_data.len() as u64,
+            PreserveTiffLayout::Big,
+        );
+        let strip_offset_value = strip_offset_override.unwrap_or(pixel_offset);
+
+        let mut entries = vec![
+            test_bigtiff_long_entry_data(0x0100, 64),
+            test_bigtiff_long_entry_data(0x0101, 32),
+            test_bigtiff_short_values_entry_data(0x0102, &[8, 8, 8]),
+            test_bigtiff_short_entry_data(0x0103, 1),
+            test_bigtiff_short_entry_data(0x0106, 2),
+            test_bigtiff_ascii_offset_entry_data(0x010f, make.len() as u64, make_offset),
+            test_bigtiff_ascii_offset_entry_data(0x0110, model.len() as u64, model_offset),
+            test_bigtiff_long8_entry_data(0x0111, strip_offset_value),
+            test_bigtiff_short_entry_data(0x0115, 3),
+            test_bigtiff_long_entry_data(0x0116, 1),
+            test_bigtiff_long8_entry_data(0x0117, pixel_data.len() as u64),
+            test_bigtiff_short_entry_data(0x011c, 1),
+            test_bigtiff_short_entry_data(0x0128, 2),
+            test_bigtiff_ifd8_entry_data(TIFF_EXIF_IFD_POINTER_TAG, exif_offset),
+        ];
+        entries.sort_by_key(|entry| entry.0);
+
+        let mut data = vec![b'I', b'I', b'+', 0, 8, 0, 0, 0];
+        data.extend_from_slice(&ifd0_offset.to_le_bytes());
+        data.extend_from_slice(&(entries.len() as u64).to_le_bytes());
+        for entry in entries {
+            append_synthetic_bigtiff_entry(&mut data, entry);
+        }
+        data.extend_from_slice(&0u64.to_le_bytes());
+
+        data.resize(make_offset as usize, 0);
+        data.extend_from_slice(make);
+        data.resize(model_offset as usize, 0);
+        data.extend_from_slice(model);
+        data.resize(pixel_offset as usize, 0);
+        data.extend_from_slice(&pixel_data);
+        data.resize(exif_offset as usize, 0);
+        append_synthetic_bigtiff_exif_ifd(&mut data);
+
+        std::fs::write(path, data).expect("synthetic BigTIFF should be written");
+
+        SyntheticBigTiffOffsets { pixel_offset }
+    }
+
+    fn write_synthetic_bigtiff_with_classic_exif_child(path: &Path) {
+        let make = b"ClassicExifChild\0";
+        let date_time = b"2026:06:29 10:30:00\0";
+        let ifd0_offset = 16u64;
+        let ifd0_entry_count = 4usize;
+        let ifd0_fixed_len = 8 + ifd0_entry_count * 20 + 8;
+        let make_offset = ifd0_offset + ifd0_fixed_len as u64;
+        let exif_offset = align_offset(make_offset + make.len() as u64, PreserveTiffLayout::Big);
+        let date_time_offset = u32::try_from(exif_offset + 2 + 12 + 4)
+            .expect("synthetic classic Exif child offset should fit u32");
+
+        let mut entries = vec![
+            (0x0100, 3, 1, 1u16.to_be_bytes().to_vec()),
+            (0x0101, 3, 1, 1u16.to_be_bytes().to_vec()),
+            (
+                0x010f,
+                2,
+                make.len() as u64,
+                make_offset.to_be_bytes().to_vec(),
+            ),
+            (
+                TIFF_EXIF_IFD_POINTER_TAG,
+                16,
+                1,
+                exif_offset.to_be_bytes().to_vec(),
+            ),
+        ];
+        entries.sort_by_key(|entry| entry.0);
+
+        let mut data = vec![b'M', b'M', 0, b'+', 0, 8, 0, 0];
+        data.extend_from_slice(&ifd0_offset.to_be_bytes());
+        data.extend_from_slice(&(entries.len() as u64).to_be_bytes());
+        for entry in entries {
+            append_synthetic_bigtiff_entry_be(&mut data, entry);
+        }
+        data.extend_from_slice(&0u64.to_be_bytes());
+        data.resize(make_offset as usize, 0);
+        data.extend_from_slice(make);
+        data.resize(exif_offset as usize, 0);
+        data.extend_from_slice(&1u16.to_be_bytes());
+        data.extend_from_slice(&0x9003u16.to_be_bytes());
+        data.extend_from_slice(&2u16.to_be_bytes());
+        data.extend_from_slice(&(date_time.len() as u32).to_be_bytes());
+        data.extend_from_slice(&date_time_offset.to_be_bytes());
+        data.extend_from_slice(&0u32.to_be_bytes());
+        data.extend_from_slice(date_time);
+
+        std::fs::write(path, data).expect("synthetic mixed-layout BigTIFF should be written");
+    }
+
+    fn append_synthetic_bigtiff_exif_ifd(data: &mut Vec<u8>) {
+        let ifd_offset = data.len() as u64;
+        let date_time = b"2026:06:15 12:00:00\0";
+        let date_time_offset = ifd_offset + 8 + 20 + 8;
+        data.extend_from_slice(&1u64.to_le_bytes());
+        append_synthetic_bigtiff_entry(
+            data,
+            test_bigtiff_ascii_offset_entry_data(0x9003, date_time.len() as u64, date_time_offset),
+        );
+        data.extend_from_slice(&0u64.to_le_bytes());
+        data.resize(date_time_offset as usize, 0);
+        data.extend_from_slice(date_time);
+    }
+
+    fn append_synthetic_bigtiff_entry(
+        data: &mut Vec<u8>,
+        (tag, type_id, count, mut value): (u16, u16, u64, Vec<u8>),
+    ) {
+        data.extend_from_slice(&tag.to_le_bytes());
+        data.extend_from_slice(&type_id.to_le_bytes());
+        data.extend_from_slice(&count.to_le_bytes());
+        value.resize(8, 0);
+        data.extend_from_slice(&value[..8]);
+    }
+
+    fn append_synthetic_bigtiff_entry_be(
+        data: &mut Vec<u8>,
+        (tag, type_id, count, mut value): (u16, u16, u64, Vec<u8>),
+    ) {
+        data.extend_from_slice(&tag.to_be_bytes());
+        data.extend_from_slice(&type_id.to_be_bytes());
+        data.extend_from_slice(&count.to_be_bytes());
+        value.resize(8, 0);
+        data.extend_from_slice(&value[..8]);
+    }
+
+    fn test_bigtiff_ascii_offset_entry_data(
+        tag: u16,
+        count: u64,
+        offset: u64,
+    ) -> (u16, u16, u64, Vec<u8>) {
+        (tag, 2, count, offset.to_le_bytes().to_vec())
+    }
+
+    fn test_bigtiff_ifd8_entry_data(tag: u16, value: u64) -> (u16, u16, u64, Vec<u8>) {
+        (tag, 18, 1, value.to_le_bytes().to_vec())
+    }
+
+    fn test_bigtiff_long8_entry_data(tag: u16, value: u64) -> (u16, u16, u64, Vec<u8>) {
+        (tag, 16, 1, value.to_le_bytes().to_vec())
+    }
+
+    fn test_bigtiff_long_entry_data(tag: u16, value: u32) -> (u16, u16, u64, Vec<u8>) {
+        (tag, 4, 1, value.to_le_bytes().to_vec())
+    }
+
+    fn test_bigtiff_short_entry_data(tag: u16, value: u16) -> (u16, u16, u64, Vec<u8>) {
+        (tag, 3, 1, value.to_le_bytes().to_vec())
+    }
+
+    fn test_bigtiff_short_values_entry_data(tag: u16, values: &[u16]) -> (u16, u16, u64, Vec<u8>) {
+        let mut bytes = Vec::new();
+        for value in values {
+            bytes.extend_from_slice(&value.to_le_bytes());
+        }
+        (tag, 3, values.len() as u64, bytes)
+    }
+
     fn write_synthetic_pyramid_tiff(path: &Path) -> SyntheticPyramidTiffOffsets {
         let mut entries = vec![
             test_tiff_long_entry_data(0x0100, 64),
@@ -14413,7 +15768,11 @@ frames:
             .sum::<usize>();
         let pixel_offset = (base_data_offset + offset_data_len) as u32;
         let pixel_data = vec![0x10, 0x20, 0x30];
-        let sub_ifd_offset = align_offset(pixel_offset + pixel_data.len() as u32);
+        let sub_ifd_offset = u32::try_from(align_offset(
+            u64::from(pixel_offset + pixel_data.len() as u32),
+            PreserveTiffLayout::Classic,
+        ))
+        .expect("synthetic TIFF offset should fit u32");
         for entry in &mut entries {
             match entry.0 {
                 0x0111 => entry.3 = pixel_offset.to_be_bytes().to_vec(),
