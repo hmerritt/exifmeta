@@ -11,7 +11,7 @@ use std::sync::{
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use chrono::{DateTime, Local};
+use chrono::{DateTime, Local, LocalResult, NaiveDateTime, TimeZone};
 use colored::Colorize;
 use crossterm::cursor::SetCursorStyle;
 use crossterm::event::{self, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
@@ -1902,6 +1902,7 @@ fn interactive_write_args() -> WriteArgs {
         remove: Vec::new(),
         privacy: false,
         no_overwrite: false,
+        datetime_offset: false,
         extensions: Vec::new(),
         recursive: false,
     }
@@ -5106,6 +5107,7 @@ fn write_command(dry_run: bool, args: WriteArgs) -> Result<(), String> {
     print!("{}", format_write_frames_heading());
     flush_stdout();
 
+    let mut datetime_offset_index = 0usize;
     for image in targets {
         let Some(frame) = plan.frame_for_image(&image) else {
             summary.skipped_files += 1;
@@ -5135,12 +5137,17 @@ fn write_command(dry_run: bool, args: WriteArgs) -> Result<(), String> {
 
         let file_started = Instant::now();
         let progress = TerminalSpinner::start(spinner, "writing metadata".to_string());
-        let result = apply_tags_to_image(
+        let offset_index = args.datetime_offset.then_some(datetime_offset_index);
+        if args.datetime_offset {
+            datetime_offset_index = datetime_offset_index.saturating_add(1);
+        }
+        let result = apply_tags_to_image_with_datetime_offset(
             &file_output.image,
             &frame.tags,
             dry_run,
             &args,
             strip_mode.as_ref(),
+            offset_index,
         );
         progress.finish();
         let elapsed_ms = file_started.elapsed().as_millis();
@@ -5731,6 +5738,20 @@ fn set_file_timestamps(image: &Path, timestamp: SystemTime) -> Result<(), String
     let mut times = FileTimes::new()
         .set_accessed(timestamp)
         .set_modified(timestamp);
+    #[cfg(windows)]
+    {
+        times = times.set_created(timestamp);
+    }
+
+    File::options()
+        .write(true)
+        .open(image)
+        .and_then(|file| file.set_times(times))
+        .map_err(|error| error.to_string())
+}
+
+fn set_file_created_modified_timestamps(image: &Path, timestamp: SystemTime) -> Result<(), String> {
+    let mut times = FileTimes::new().set_modified(timestamp);
     #[cfg(windows)]
     {
         times = times.set_created(timestamp);
@@ -6708,11 +6729,25 @@ fn apply_tags_to_image(
     args: &WriteArgs,
     strip_mode: Option<&StripMode>,
 ) -> WriteFileResult {
+    apply_tags_to_image_with_datetime_offset(image, tags, dry_run, args, strip_mode, None)
+}
+
+fn apply_tags_to_image_with_datetime_offset(
+    image: &Path,
+    tags: &[WriteTag],
+    dry_run: bool,
+    args: &WriteArgs,
+    strip_mode: Option<&StripMode>,
+    datetime_offset_index: Option<usize>,
+) -> WriteFileResult {
     let mut result = WriteFileResult::default();
     let mut writable_tags = Vec::new();
     let mut custom_tags = Vec::new();
+    let mut tags = tags.to_vec();
+    let datetime_offset_file_timestamp = datetime_offset_index
+        .and_then(|index| apply_datetime_offset_to_tags(&mut tags, index, &mut result));
 
-    for tag in tags {
+    for tag in &tags {
         if is_blank_yaml_value(&tag.value) {
             continue;
         }
@@ -6842,6 +6877,11 @@ fn apply_tags_to_image(
             1
         };
     }
+    let file_timestamp_after_write = datetime_offset_file_timestamp.filter(|timestamp| {
+        pending_write_tags
+            .iter()
+            .any(|tag| writable_tag_name(tag) == Some(timestamp.source_tag))
+    });
 
     if dry_run {
         result.written = pending_written;
@@ -6863,13 +6903,155 @@ fn apply_tags_to_image(
                 result.errors.push(error);
             } else {
                 result.written = pending_written;
+                apply_datetime_offset_file_timestamp(
+                    image,
+                    file_timestamp_after_write,
+                    &mut result,
+                );
             }
         } else {
             result.written = pending_written;
+            apply_datetime_offset_file_timestamp(image, file_timestamp_after_write, &mut result);
         }
     }
 
     result
+}
+
+#[derive(Debug, Clone, Copy)]
+struct DateTimeOffsetFileTimestamp {
+    source_tag: &'static str,
+    timestamp: SystemTime,
+}
+
+#[derive(Debug, Clone, Copy, Default)]
+struct DateTimeOffsetTagResult {
+    found: bool,
+    file_timestamp: Option<DateTimeOffsetFileTimestamp>,
+}
+
+fn apply_datetime_offset_to_tags(
+    tags: &mut [WriteTag],
+    offset_index: usize,
+    result: &mut WriteFileResult,
+) -> Option<DateTimeOffsetFileTimestamp> {
+    let date_time_original =
+        apply_datetime_offset_to_tag(tags, "DateTimeOriginal", offset_index, result);
+    let create_date = apply_datetime_offset_to_tag(tags, "CreateDate", offset_index, result);
+
+    if !date_time_original.found && !create_date.found {
+        result.warnings.push(
+            "--datetime-offset requested but neither DateTimeOriginal nor CreateDate is set"
+                .to_string(),
+        );
+    }
+
+    date_time_original
+        .file_timestamp
+        .or(create_date.file_timestamp)
+}
+
+fn apply_datetime_offset_to_tag(
+    tags: &mut [WriteTag],
+    name: &'static str,
+    offset_index: usize,
+    result: &mut WriteFileResult,
+) -> DateTimeOffsetTagResult {
+    let Some(tag) = tags
+        .iter_mut()
+        .find(|tag| tag.name == name && !is_blank_yaml_value(&tag.value))
+    else {
+        return DateTimeOffsetTagResult::default();
+    };
+
+    let Ok(offset_datetime) = offset_yaml_datetime(&tag.value, offset_index) else {
+        tag.value = YamlValue::Null;
+        result.invalid_tags.push(name.to_string());
+        return DateTimeOffsetTagResult {
+            found: true,
+            file_timestamp: None,
+        };
+    };
+
+    tag.value = YamlValue::String(format_exif_datetime(offset_datetime));
+    let file_timestamp = match system_time_from_local_datetime(offset_datetime) {
+        Some(timestamp) => Some(DateTimeOffsetFileTimestamp {
+            source_tag: name,
+            timestamp,
+        }),
+        None => {
+            result.warnings.push(format!(
+                "{name} offset value could not be converted to a local file timestamp"
+            ));
+            None
+        }
+    };
+
+    DateTimeOffsetTagResult {
+        found: true,
+        file_timestamp,
+    }
+}
+
+fn offset_yaml_datetime(value: &YamlValue, offset_index: usize) -> Result<NaiveDateTime, String> {
+    let normalized = normalized_offset_datetime(value)
+        .ok_or_else(|| "datetime value must be a string, number, or boolean".to_string())?;
+    let datetime = NaiveDateTime::parse_from_str(&normalized, "%Y:%m:%d %H:%M:%S")
+        .map_err(|error| error.to_string())?;
+    let seconds = i64::try_from(offset_index)
+        .map_err(|_| "datetime offset index exceeded supported range".to_string())?;
+    datetime
+        .checked_add_signed(chrono::Duration::seconds(seconds))
+        .ok_or_else(|| "datetime offset exceeded supported range".to_string())
+}
+
+fn normalized_offset_datetime(value: &YamlValue) -> Option<String> {
+    let mut normalized = yaml_string(value)?.replace('-', ":");
+    if normalized.len() == 10 {
+        let bytes = normalized.as_bytes();
+        if bytes.get(4) == Some(&b':') && bytes.get(7) == Some(&b':') {
+            normalized.push_str(" 00:00:00");
+        }
+    } else if normalized.len() == 16 {
+        let bytes = normalized.as_bytes();
+        if bytes.get(4) == Some(&b':')
+            && bytes.get(7) == Some(&b':')
+            && bytes.get(10) == Some(&b' ')
+            && bytes.get(13) == Some(&b':')
+        {
+            normalized.push_str(":00");
+        }
+    }
+
+    Some(normalized)
+}
+
+fn format_exif_datetime(datetime: NaiveDateTime) -> String {
+    datetime.format("%Y:%m:%d %H:%M:%S").to_string()
+}
+
+fn system_time_from_local_datetime(datetime: NaiveDateTime) -> Option<SystemTime> {
+    match Local.from_local_datetime(&datetime) {
+        LocalResult::Single(datetime) => Some(datetime.into()),
+        LocalResult::Ambiguous(earliest, _) => Some(earliest.into()),
+        LocalResult::None => None,
+    }
+}
+
+fn apply_datetime_offset_file_timestamp(
+    image: &Path,
+    file_timestamp: Option<DateTimeOffsetFileTimestamp>,
+    result: &mut WriteFileResult,
+) {
+    let Some(file_timestamp) = file_timestamp else {
+        return;
+    };
+
+    if let Err(error) = set_file_created_modified_timestamps(image, file_timestamp.timestamp) {
+        result
+            .errors
+            .push(format!("failed to set file timestamps: {error}"));
+    }
 }
 
 fn write_exif_metadata_to_image(
@@ -11367,6 +11549,7 @@ mod tests {
             remove: Vec::new(),
             privacy: false,
             no_overwrite: false,
+            datetime_offset: false,
             extensions: Vec::new(),
             recursive: false,
         };
@@ -12047,6 +12230,250 @@ mod tests {
         assert!(names.contains("Make"));
         assert!(names.contains("Model"));
         assert!(names.contains("Artist"));
+
+        let _ = std::fs::remove_dir_all(directory);
+    }
+
+    #[test]
+    fn write_command_datetime_offset_staggers_targets_by_resolved_order() {
+        let directory = temporary_test_directory("write-datetime-offset-command");
+        let metadata = directory.join(METADATA_FILE_NAME);
+        std::fs::write(
+            &metadata,
+            r#"
+exif:
+  DateTimeOriginal: 2026-05-16
+"#,
+        )
+        .expect("metadata should be written");
+        let first = directory.join("01.jpg");
+        let second = directory.join("02.jpg");
+        std::fs::write(&second, [0xff, 0xd8, 0xff, 0xd9]).expect("second image should be written");
+        std::fs::write(&first, [0xff, 0xd8, 0xff, 0xd9]).expect("first image should be written");
+        let args = WriteArgs {
+            metadata_or_targets: Some(metadata),
+            datetime_offset: true,
+            ..default_write_args()
+        };
+
+        write_command(false, args).expect("write should succeed");
+
+        assert_eq!(
+            exif_ascii_field_value(&first, Tag::DateTimeOriginal).as_deref(),
+            Some("2026:05:16 00:00:00")
+        );
+        assert_eq!(
+            exif_ascii_field_value(&second, Tag::DateTimeOriginal).as_deref(),
+            Some("2026:05:16 00:00:01")
+        );
+        assert_file_timestamp_close(
+            std::fs::metadata(&first)
+                .expect("first metadata should be readable")
+                .modified()
+                .expect("first modified time should be readable"),
+            test_local_datetime("2026:05:16 00:00:00"),
+        );
+        assert_file_timestamp_close(
+            std::fs::metadata(&second)
+                .expect("second metadata should be readable")
+                .modified()
+                .expect("second modified time should be readable"),
+            test_local_datetime("2026:05:16 00:00:01"),
+        );
+
+        let _ = std::fs::remove_dir_all(directory);
+    }
+
+    #[test]
+    fn write_datetime_offset_offsets_date_tags_independently() {
+        let directory = temporary_test_directory("write-datetime-offset-independent");
+        let image = directory.join("image.jpg");
+        std::fs::write(&image, [0xff, 0xd8, 0xff, 0xd9]).expect("image should be written");
+        let args = WriteArgs {
+            datetime_offset: true,
+            ..default_write_args()
+        };
+        let tags = vec![
+            WriteTag {
+                name: "DateTimeOriginal".to_string(),
+                value: YamlValue::String("2026-05-16".to_string()),
+            },
+            WriteTag {
+                name: "CreateDate".to_string(),
+                value: YamlValue::String("2026-06-01".to_string()),
+            },
+        ];
+
+        let result =
+            apply_tags_to_image_with_datetime_offset(&image, &tags, false, &args, None, Some(2));
+
+        assert!(result.errors.is_empty(), "{:?}", result.errors);
+        assert_eq!(result.written, 2);
+        assert_eq!(
+            exif_ascii_field_value(&image, Tag::DateTimeOriginal).as_deref(),
+            Some("2026:05:16 00:00:02")
+        );
+        assert_eq!(
+            exif_ascii_field_value(&image, Tag::DateTimeDigitized).as_deref(),
+            Some("2026:06:01 00:00:02")
+        );
+        assert_file_timestamp_close(
+            std::fs::metadata(&image)
+                .expect("image metadata should be readable")
+                .modified()
+                .expect("modified time should be readable"),
+            test_local_datetime("2026:05:16 00:00:02"),
+        );
+        #[cfg(windows)]
+        assert_file_timestamp_close(
+            std::fs::metadata(&image)
+                .expect("image metadata should be readable")
+                .created()
+                .expect("creation time should be readable"),
+            test_local_datetime("2026:05:16 00:00:02"),
+        );
+
+        let _ = std::fs::remove_dir_all(directory);
+    }
+
+    #[test]
+    fn write_datetime_offset_uses_create_date_for_file_timestamp_without_date_time_original() {
+        let directory = temporary_test_directory("write-datetime-offset-create-date");
+        let image = directory.join("image.jpg");
+        std::fs::write(&image, [0xff, 0xd8, 0xff, 0xd9]).expect("image should be written");
+        let args = WriteArgs {
+            datetime_offset: true,
+            ..default_write_args()
+        };
+        let tags = vec![WriteTag {
+            name: "CreateDate".to_string(),
+            value: YamlValue::String("2026-06-01".to_string()),
+        }];
+
+        let result =
+            apply_tags_to_image_with_datetime_offset(&image, &tags, false, &args, None, Some(3));
+
+        assert!(result.errors.is_empty(), "{:?}", result.errors);
+        assert_eq!(result.written, 1);
+        assert_eq!(
+            exif_ascii_field_value(&image, Tag::DateTimeDigitized).as_deref(),
+            Some("2026:06:01 00:00:03")
+        );
+        assert_file_timestamp_close(
+            std::fs::metadata(&image)
+                .expect("image metadata should be readable")
+                .modified()
+                .expect("modified time should be readable"),
+            test_local_datetime("2026:06:01 00:00:03"),
+        );
+
+        let _ = std::fs::remove_dir_all(directory);
+    }
+
+    #[test]
+    fn write_datetime_offset_warns_and_writes_other_tags_when_datetime_is_missing() {
+        let directory = temporary_test_directory("write-datetime-offset-missing");
+        let image = directory.join("image.jpg");
+        std::fs::write(&image, [0xff, 0xd8, 0xff, 0xd9]).expect("image should be written");
+        let args = WriteArgs {
+            datetime_offset: true,
+            ..default_write_args()
+        };
+        let tags = vec![WriteTag {
+            name: "Make".to_string(),
+            value: YamlValue::String("Nikon".to_string()),
+        }];
+
+        let result =
+            apply_tags_to_image_with_datetime_offset(&image, &tags, false, &args, None, Some(0));
+
+        assert!(result.errors.is_empty(), "{:?}", result.errors);
+        assert_eq!(result.written, 1);
+        assert_eq!(
+            result.warnings,
+            ["--datetime-offset requested but neither DateTimeOriginal nor CreateDate is set"]
+        );
+        assert_eq!(
+            exif_ascii_field_value(&image, Tag::Make).as_deref(),
+            Some("Nikon")
+        );
+
+        let _ = std::fs::remove_dir_all(directory);
+    }
+
+    #[test]
+    fn write_datetime_offset_dry_run_leaves_file_and_timestamps_unchanged() {
+        let directory = temporary_test_directory("write-datetime-offset-dry-run");
+        let image = directory.join("image.jpg");
+        std::fs::write(&image, [0xff, 0xd8, 0xff, 0xd9]).expect("image should be written");
+        let before = std::fs::read(&image).expect("image should be readable");
+        let initial_timestamp = privacy_file_timestamp() + Duration::from_secs(86_400);
+        set_file_created_modified_timestamps(&image, initial_timestamp)
+            .expect("test timestamps should be set");
+        let args = WriteArgs {
+            datetime_offset: true,
+            ..default_write_args()
+        };
+        let tags = vec![WriteTag {
+            name: "DateTimeOriginal".to_string(),
+            value: YamlValue::String("2026-05-16".to_string()),
+        }];
+
+        let result =
+            apply_tags_to_image_with_datetime_offset(&image, &tags, true, &args, None, Some(1));
+
+        assert!(result.errors.is_empty(), "{:?}", result.errors);
+        assert_eq!(result.written, 1);
+        assert_eq!(
+            std::fs::read(&image).expect("image should be readable"),
+            before
+        );
+        assert_file_timestamp_close(
+            std::fs::metadata(&image)
+                .expect("image metadata should be readable")
+                .modified()
+                .expect("modified time should be readable"),
+            initial_timestamp,
+        );
+
+        let _ = std::fs::remove_dir_all(directory);
+    }
+
+    #[test]
+    fn write_datetime_offset_no_overwrite_skips_datetime_without_changing_file_timestamps() {
+        let directory = temporary_test_directory("write-datetime-offset-no-overwrite");
+        let image = directory.join("image.jpg");
+        write_test_exif_tags(&image, [("DateTimeOriginal", "2026-05-15")]);
+        let initial_timestamp = privacy_file_timestamp() + Duration::from_secs(172_800);
+        set_file_created_modified_timestamps(&image, initial_timestamp)
+            .expect("test timestamps should be set");
+        let args = WriteArgs {
+            datetime_offset: true,
+            no_overwrite: true,
+            ..default_write_args()
+        };
+        let tags = vec![WriteTag {
+            name: "DateTimeOriginal".to_string(),
+            value: YamlValue::String("2026-05-16".to_string()),
+        }];
+
+        let result =
+            apply_tags_to_image_with_datetime_offset(&image, &tags, false, &args, None, Some(1));
+
+        assert!(result.errors.is_empty(), "{:?}", result.errors);
+        assert_eq!(result.written, 0);
+        assert_eq!(result.skipped, ["DateTimeOriginal already exists"]);
+        assert_eq!(
+            exif_ascii_field_value(&image, Tag::DateTimeOriginal).as_deref(),
+            Some("2026:05:15 00:00:00")
+        );
+        assert_file_timestamp_close(
+            std::fs::metadata(&image)
+                .expect("image metadata should be readable")
+                .modified()
+                .expect("modified time should be readable"),
+            initial_timestamp,
+        );
 
         let _ = std::fs::remove_dir_all(directory);
     }
@@ -13258,6 +13685,7 @@ frames:
             remove: Vec::new(),
             privacy: false,
             no_overwrite: false,
+            datetime_offset: false,
             extensions: Vec::new(),
             recursive: false,
         };
@@ -15328,6 +15756,7 @@ frames:
             remove: Vec::new(),
             privacy: false,
             no_overwrite: false,
+            datetime_offset: false,
             extensions: Vec::new(),
             recursive: false,
         };
@@ -15344,6 +15773,7 @@ frames:
             remove: Vec::new(),
             privacy: false,
             no_overwrite: false,
+            datetime_offset: false,
             extensions: Vec::new(),
             recursive: false,
         }
@@ -15440,6 +15870,12 @@ frames:
                 .expect("creation time should be readable"),
             expected,
         );
+    }
+
+    fn test_local_datetime(value: &str) -> SystemTime {
+        let datetime = NaiveDateTime::parse_from_str(value, "%Y:%m:%d %H:%M:%S")
+            .expect("test datetime should parse");
+        system_time_from_local_datetime(datetime).expect("test datetime should be local")
     }
 
     fn assert_file_timestamp_close(actual: SystemTime, expected: SystemTime) {

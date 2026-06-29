@@ -60,6 +60,7 @@ scoop install exifmeta
 | `--dry-run`      | Runs the program in 'simulation' mode, without making any changes to any files                                                             |
 | `--strip`        | With `write`, remove all existing EXIF data from each file before adding new data                                                          |
 | `--no-overwrite` | Prevents overwriting exif data if there is already data there                                                                              |
+| `--datetime-offset` | With `write`, stagger DateTimeOriginal and CreateDate by one second per written file and update file create/modify timestamps          |
 | `--extensions`   | Restricts processing to specified file typologies to prevent the script from attempting to modify unsupported binaries (e.g., -e jpg,tiff) |
 | `--recursive`    | Find image files across all subdirectories, applying the root configuration to nested image repositories                                   |
 | `--verify`       | Re-read images after `strip` and fail if EXIF metadata remains                                                                             |
@@ -124,6 +125,20 @@ You can also write to one image:
 
 ```sh
 exifmeta write metadata.yml "10.tif"
+```
+
+Use `--datetime-offset` to keep images with the same date in filename order when apps sort by capture time. Each file with metadata gets a one-second offset in the resolved write order, and the file create/modify timestamps are set to the same offset time:
+
+```sh
+exifmeta write metadata.yml --datetime-offset
+```
+
+With `DateTimeOriginal: 2026-05-16`, the written values are:
+
+```text
+01.tif: 2026:05:16 00:00:00
+02.tif: 2026:05:16 00:00:01
+03.tif: 2026:05:16 00:00:02
 ```
 
 ### `read`

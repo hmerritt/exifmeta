@@ -96,6 +96,12 @@ pub struct WriteArgs {
     pub no_overwrite: bool,
 
     #[arg(
+        long,
+        help = "Stagger DateTimeOriginal and CreateDate by one second per written file"
+    )]
+    pub datetime_offset: bool,
+
+    #[arg(
         short = 'e',
         long,
         value_delimiter = ',',
@@ -335,6 +341,7 @@ mod tests {
             "write",
             "--strip",
             "--no-overwrite",
+            "--datetime-offset",
             "--extensions",
             "jpg,tiff",
             "--recursive",
@@ -352,6 +359,7 @@ mod tests {
         assert!(args.remove.is_empty());
         assert!(!args.privacy);
         assert!(args.no_overwrite);
+        assert!(args.datetime_offset);
         assert!(args.recursive);
         assert_eq!(args.extensions, ["jpg", "tiff"]);
     }
