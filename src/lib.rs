@@ -20,6 +20,7 @@ use crossterm::terminal::{
     EnterAlternateScreen, LeaveAlternateScreen, disable_raw_mode, enable_raw_mode,
 };
 use exif::{Context, Error as ExifError, Exif, Field, Reader, Tag, Value};
+use little_exif::endian::Endian as WritableEndian;
 use little_exif::exif_tag::ExifTag as WritableExifTag;
 use little_exif::ifd::ExifTagGroup;
 use little_exif::metadata::Metadata as WritableMetadata;
@@ -6654,6 +6655,15 @@ fn apply_tags_to_image(
         }
     }
 
+    if !dry_run && !writable_tags.is_empty() {
+        if let Some(error) = bigtiff_write_error(image) {
+            result
+                .errors
+                .push(format!("failed to write EXIF metadata: {error}"));
+            return result;
+        }
+    }
+
     let safety_snapshot = if dry_run || writable_tags.is_empty() {
         None
     } else {
@@ -6679,23 +6689,63 @@ fn apply_tags_to_image(
         }
     }
 
-    let mut metadata =
-        WritableMetadata::new_from_path(image).unwrap_or_else(|_| WritableMetadata::new());
-    if !custom_tags.is_empty()
-        && metadata
+    let is_tiff = is_tiff_image(image);
+    let mut writable_metadata_read_error = None;
+    let mut metadata = match WritableMetadata::new_from_path(image) {
+        Ok(metadata) => Some(metadata),
+        Err(error) if is_tiff => {
+            writable_metadata_read_error = Some(error.to_string());
+            None
+        }
+        Err(_) => Some(WritableMetadata::new()),
+    };
+    let fallback_read_metadata =
+        if metadata.is_none() && (args.no_overwrite || !custom_tags.is_empty()) {
+            match read_metadata(image) {
+                Ok(metadata) => Some(metadata),
+                Err(error) => {
+                    result.errors.push(format!(
+                        "failed to read EXIF metadata for TIFF fallback: {error}"
+                    ));
+                    return result;
+                }
+            }
+        } else {
+            None
+        };
+
+    let replaces_non_custom_user_comment = if let Some(metadata) = metadata.as_ref() {
+        metadata
             .get_tag(&WritableExifTag::UserComment(Vec::new()))
             .any(|tag| !writable_user_comment_has_custom_payload(tag))
-    {
+    } else {
+        fallback_read_metadata.as_ref().is_some_and(|metadata| {
+            metadata
+                .exif
+                .fields()
+                .filter(|field| field.tag == Tag::UserComment)
+                .any(|field| !is_exifmeta_custom_payload_field(field))
+        })
+    };
+    if !custom_tags.is_empty() && replaces_non_custom_user_comment {
         result
             .warnings
             .push("replacing existing non-exifmeta UserComment".to_string());
     }
 
     let mut pending_written = 0;
+    let mut pending_write_tags = Vec::new();
     let mut allowed_write_keys = HashSet::new();
     for tag in writable_tags {
         let is_custom_payload = matches!(tag, WritableExifTag::UserComment(_));
-        if args.no_overwrite && !is_custom_payload && metadata.get_tag(&tag).next().is_some() {
+        let already_exists = metadata
+            .as_ref()
+            .is_some_and(|metadata| metadata.get_tag(&tag).next().is_some())
+            || metadata.is_none()
+                && fallback_read_metadata
+                    .as_ref()
+                    .is_some_and(|metadata| readable_metadata_has_writable_tag(metadata, &tag));
+        if args.no_overwrite && !is_custom_payload && already_exists {
             result.skipped.push(format!(
                 "{} already exists",
                 writable_tag_name(&tag).unwrap_or("EXIF tag")
@@ -6704,7 +6754,10 @@ fn apply_tags_to_image(
         }
 
         allowed_write_keys.insert(ExifTagKey::from_writable_tag(&tag));
-        metadata.set_tag(tag);
+        if let Some(metadata) = metadata.as_mut() {
+            metadata.set_tag(tag.clone());
+        }
+        pending_write_tags.push(tag);
         pending_written += if is_custom_payload {
             custom_tags.len()
         } else {
@@ -6718,7 +6771,12 @@ fn apply_tags_to_image(
     }
 
     if pending_written > 0 {
-        if let Err(error) = metadata.write_to_file(image) {
+        if let Err(error) = write_exif_metadata_to_image(
+            image,
+            metadata,
+            writable_metadata_read_error.as_deref(),
+            &pending_write_tags,
+        ) {
             result
                 .errors
                 .push(format!("failed to write EXIF metadata: {error}"));
@@ -6734,6 +6792,533 @@ fn apply_tags_to_image(
     }
 
     result
+}
+
+fn write_exif_metadata_to_image(
+    image: &Path,
+    metadata: Option<WritableMetadata>,
+    writable_metadata_read_error: Option<&str>,
+    tags: &[WritableExifTag],
+) -> Result<(), String> {
+    let is_tiff = is_tiff_image(image);
+    if let Some(metadata) = metadata {
+        return match metadata.write_to_file(image) {
+            Ok(()) => Ok(()),
+            Err(error) if is_tiff => {
+                let primary_error = error.to_string();
+                tiff_preserve_write_tags(image, tags).map_err(|fallback_error| {
+                    format!(
+                        "{primary_error}; preserving TIFF write fallback failed: {fallback_error}"
+                    )
+                })
+            }
+            Err(error) => Err(error.to_string()),
+        };
+    }
+
+    if is_tiff {
+        return tiff_preserve_write_tags(image, tags).map_err(|fallback_error| {
+            writable_metadata_read_error.map_or(fallback_error.clone(), |read_error| {
+                format!(
+                    "little_exif could not decode TIFF ({read_error}); preserving TIFF write fallback failed: {fallback_error}"
+                )
+            })
+        });
+    }
+
+    Err(writable_metadata_read_error
+        .map(ToString::to_string)
+        .unwrap_or_else(|| "failed to read writable EXIF metadata".to_string()))
+}
+
+fn readable_metadata_has_writable_tag(metadata: &ReadMetadata, tag: &WritableExifTag) -> bool {
+    let key = ExifTagKey::from_writable_tag(tag);
+    metadata
+        .exif
+        .fields()
+        .any(|field| ExifTagKey::from_field(field) == key)
+}
+
+fn bigtiff_write_error(image: &Path) -> Option<String> {
+    let signature = read_file_signature(image)?;
+    if signature.starts_with(b"II+\0") || signature.starts_with(b"MM\0+") {
+        Some("BigTIFF is not supported for TIFF metadata writes".to_string())
+    } else {
+        None
+    }
+}
+
+const TIFF_EXIF_IFD_POINTER_TAG: u16 = 0x8769;
+const TIFF_GPS_IFD_POINTER_TAG: u16 = 0x8825;
+const TIFF_INTEROP_IFD_POINTER_TAG: u16 = 0xA005;
+
+fn tiff_preserve_write_tags(image: &Path, tags: &[WritableExifTag]) -> Result<(), String> {
+    let mut file = PreserveTiffFile::read(image)?;
+    file.apply_writable_tags(tags);
+    file.write(image)
+}
+
+#[derive(Debug, Clone)]
+struct PreserveTiffFile {
+    bytes: Vec<u8>,
+    endian: PreserveTiffEndian,
+    ifd0: PreserveTiffIfd,
+    exif: Option<PreserveTiffIfd>,
+    gps: Option<PreserveTiffIfd>,
+    interop: Option<PreserveTiffIfd>,
+}
+
+impl PreserveTiffFile {
+    fn read(path: &Path) -> Result<Self, String> {
+        let bytes = fs::read(path)
+            .map_err(|error| format!("failed to read {}: {error}", path.display()))?;
+        if bytes.len() < 8 {
+            return Err("TIFF file is too short".to_string());
+        }
+
+        let endian = PreserveTiffEndian::from_header(&bytes)?;
+        let magic = endian.read_u16_at(&bytes, 2)?;
+        match magic {
+            42 => {}
+            43 => return Err("BigTIFF is not supported for TIFF metadata writes".to_string()),
+            _ => return Err(format!("unsupported TIFF magic number {magic}")),
+        }
+
+        let ifd0_offset = endian.read_u32_at(&bytes, 4)?;
+        let ifd0 = PreserveTiffIfd::read(&bytes, endian, ifd0_offset)?;
+        let exif = PreserveTiffIfd::read_child(&bytes, endian, &ifd0, TIFF_EXIF_IFD_POINTER_TAG)?;
+        let gps = PreserveTiffIfd::read_child(&bytes, endian, &ifd0, TIFF_GPS_IFD_POINTER_TAG)?;
+        let interop = match exif.as_ref() {
+            Some(exif) => {
+                PreserveTiffIfd::read_child(&bytes, endian, exif, TIFF_INTEROP_IFD_POINTER_TAG)?
+            }
+            None => None,
+        };
+
+        Ok(Self {
+            bytes,
+            endian,
+            ifd0,
+            exif,
+            gps,
+            interop,
+        })
+    }
+
+    fn apply_writable_tags(&mut self, tags: &[WritableExifTag]) {
+        for tag in tags {
+            let entry = PreserveTiffValueEntry::from_writable_tag(tag, self.endian);
+            match tag.get_group() {
+                ExifTagGroup::GENERIC => self.ifd0.set_value_entry(entry),
+                ExifTagGroup::EXIF => self
+                    .exif
+                    .get_or_insert_with(PreserveTiffIfd::empty)
+                    .set_value_entry(entry),
+                ExifTagGroup::GPS => self
+                    .gps
+                    .get_or_insert_with(PreserveTiffIfd::empty)
+                    .set_value_entry(entry),
+                ExifTagGroup::INTEROP => self
+                    .interop
+                    .get_or_insert_with(PreserveTiffIfd::empty)
+                    .set_value_entry(entry),
+            }
+        }
+
+        if self.interop.is_some() && self.exif.is_none() {
+            self.exif = Some(PreserveTiffIfd::empty());
+        }
+    }
+
+    fn write(mut self, path: &Path) -> Result<(), String> {
+        let mut append_offset = align_offset(
+            u32::try_from(self.bytes.len())
+                .map_err(|_| "TIFF file is too large for classic TIFF offsets".to_string())?,
+        );
+        if self.bytes.len() < append_offset as usize {
+            self.bytes.resize(append_offset as usize, 0);
+        }
+
+        let interop_offset = if let Some(interop) = self.interop.as_ref() {
+            let offset = append_offset;
+            let encoded = interop.encode(self.endian, offset, 0)?;
+            append_offset = checked_next_offset(offset, encoded.len())?;
+            self.bytes.extend_from_slice(&encoded);
+            Some(offset)
+        } else {
+            None
+        };
+
+        let exif_offset = if let Some(exif) = self.exif.as_mut() {
+            if let Some(interop_offset) = interop_offset {
+                exif.set_pointer_entry(TIFF_INTEROP_IFD_POINTER_TAG, interop_offset, self.endian);
+            }
+            let offset = align_offset(append_offset);
+            if self.bytes.len() < offset as usize {
+                self.bytes.resize(offset as usize, 0);
+            }
+            let encoded = exif.encode(self.endian, offset, 0)?;
+            append_offset = checked_next_offset(offset, encoded.len())?;
+            self.bytes.extend_from_slice(&encoded);
+            Some(offset)
+        } else {
+            None
+        };
+
+        let gps_offset = if let Some(gps) = self.gps.as_ref() {
+            let offset = align_offset(append_offset);
+            if self.bytes.len() < offset as usize {
+                self.bytes.resize(offset as usize, 0);
+            }
+            let encoded = gps.encode(self.endian, offset, 0)?;
+            append_offset = checked_next_offset(offset, encoded.len())?;
+            self.bytes.extend_from_slice(&encoded);
+            Some(offset)
+        } else {
+            None
+        };
+
+        if let Some(exif_offset) = exif_offset {
+            self.ifd0
+                .set_pointer_entry(TIFF_EXIF_IFD_POINTER_TAG, exif_offset, self.endian);
+        }
+        if let Some(gps_offset) = gps_offset {
+            self.ifd0
+                .set_pointer_entry(TIFF_GPS_IFD_POINTER_TAG, gps_offset, self.endian);
+        }
+
+        let ifd0_offset = align_offset(append_offset);
+        if self.bytes.len() < ifd0_offset as usize {
+            self.bytes.resize(ifd0_offset as usize, 0);
+        }
+        let encoded_ifd0 = self
+            .ifd0
+            .encode(self.endian, ifd0_offset, self.ifd0.next_ifd_offset)?;
+        self.bytes.extend_from_slice(&encoded_ifd0);
+        self.endian.write_u32_at(&mut self.bytes, 4, ifd0_offset)?;
+
+        fs::write(path, &self.bytes)
+            .map_err(|error| format!("failed to write {}: {error}", path.display()))
+    }
+}
+
+#[derive(Debug, Clone)]
+struct PreserveTiffIfd {
+    entries: Vec<PreserveTiffWriteEntry>,
+    next_ifd_offset: u32,
+}
+
+impl PreserveTiffIfd {
+    fn empty() -> Self {
+        Self {
+            entries: Vec::new(),
+            next_ifd_offset: 0,
+        }
+    }
+
+    fn read(bytes: &[u8], endian: PreserveTiffEndian, offset: u32) -> Result<Self, String> {
+        let offset = usize::try_from(offset).map_err(|_| "invalid TIFF IFD offset".to_string())?;
+        if offset == 0 {
+            return Err("TIFF IFD offset is zero".to_string());
+        }
+        let count = usize::from(endian.read_u16_at(bytes, offset)?);
+        let entries_start = offset
+            .checked_add(2)
+            .ok_or_else(|| "TIFF IFD offset overflow".to_string())?;
+        let entries_len = count
+            .checked_mul(12)
+            .ok_or_else(|| "TIFF IFD entry count overflow".to_string())?;
+        let entries_end = entries_start
+            .checked_add(entries_len)
+            .ok_or_else(|| "TIFF IFD entry table overflow".to_string())?;
+        let next_offset_position = entries_end;
+        if next_offset_position
+            .checked_add(4)
+            .is_none_or(|end| end > bytes.len())
+        {
+            return Err("TIFF IFD extends past end of file".to_string());
+        }
+
+        let mut entries = Vec::with_capacity(count);
+        for index in 0..count {
+            let entry_offset = entries_start + index * 12;
+            entries.push(PreserveTiffWriteEntry::Raw(PreserveTiffRawEntry {
+                tag_id: endian.read_u16_at(bytes, entry_offset)?,
+                type_id: endian.read_u16_at(bytes, entry_offset + 2)?,
+                count: endian.read_u32_at(bytes, entry_offset + 4)?,
+                value_or_offset: bytes[entry_offset + 8..entry_offset + 12]
+                    .try_into()
+                    .expect("TIFF entry value should be four bytes"),
+            }));
+        }
+
+        Ok(Self {
+            entries,
+            next_ifd_offset: endian.read_u32_at(bytes, next_offset_position)?,
+        })
+    }
+
+    fn read_child(
+        bytes: &[u8],
+        endian: PreserveTiffEndian,
+        parent: &Self,
+        pointer_tag: u16,
+    ) -> Result<Option<Self>, String> {
+        let Some(offset) = parent.pointer_offset(pointer_tag, endian) else {
+            return Ok(None);
+        };
+        if offset == 0 {
+            return Ok(None);
+        }
+        Self::read(bytes, endian, offset).map(Some)
+    }
+
+    fn pointer_offset(&self, pointer_tag: u16, endian: PreserveTiffEndian) -> Option<u32> {
+        self.entries.iter().find_map(|entry| {
+            let PreserveTiffWriteEntry::Raw(entry) = entry else {
+                return None;
+            };
+            if entry.tag_id == pointer_tag && entry.count == 1 {
+                Some(endian.read_u32_inline(&entry.value_or_offset))
+            } else {
+                None
+            }
+        })
+    }
+
+    fn set_value_entry(&mut self, entry: PreserveTiffValueEntry) {
+        self.remove_tag(entry.tag_id);
+        self.entries.push(PreserveTiffWriteEntry::Value(entry));
+    }
+
+    fn set_pointer_entry(&mut self, tag_id: u16, offset: u32, endian: PreserveTiffEndian) {
+        self.remove_tag(tag_id);
+        let mut value = Vec::new();
+        endian.write_u32(&mut value, offset);
+        self.entries
+            .push(PreserveTiffWriteEntry::Value(PreserveTiffValueEntry {
+                tag_id,
+                type_id: 4,
+                count: 1,
+                value,
+            }));
+    }
+
+    fn remove_tag(&mut self, tag_id: u16) {
+        self.entries.retain(|entry| entry.tag_id() != tag_id);
+    }
+
+    fn encode(
+        &self,
+        endian: PreserveTiffEndian,
+        offset: u32,
+        next_ifd_offset: u32,
+    ) -> Result<Vec<u8>, String> {
+        let mut entries = self.entries.clone();
+        entries.sort_by_key(PreserveTiffWriteEntry::tag_id);
+        let entry_count = u16::try_from(entries.len())
+            .map_err(|_| "TIFF IFD has too many entries".to_string())?;
+        let fixed_len = 2usize
+            .checked_add(
+                entries
+                    .len()
+                    .checked_mul(12)
+                    .ok_or_else(|| "TIFF IFD entry count overflow while encoding".to_string())?,
+            )
+            .and_then(|len| len.checked_add(4))
+            .ok_or_else(|| "TIFF IFD fixed area overflow while encoding".to_string())?;
+        let mut encoded = Vec::with_capacity(fixed_len);
+        endian.write_u16(&mut encoded, entry_count);
+        let mut data_area = Vec::new();
+        let mut data_offset = checked_add_offset(offset, fixed_len)?;
+
+        for entry in entries {
+            match entry {
+                PreserveTiffWriteEntry::Raw(entry) => {
+                    endian.write_u16(&mut encoded, entry.tag_id);
+                    endian.write_u16(&mut encoded, entry.type_id);
+                    endian.write_u32(&mut encoded, entry.count);
+                    encoded.extend_from_slice(&entry.value_or_offset);
+                }
+                PreserveTiffWriteEntry::Value(entry) => {
+                    endian.write_u16(&mut encoded, entry.tag_id);
+                    endian.write_u16(&mut encoded, entry.type_id);
+                    endian.write_u32(&mut encoded, entry.count);
+                    let byte_count = usize::try_from(
+                        u64::from(entry.count)
+                            .checked_mul(u64::from(entry.bytes_per_component()))
+                            .ok_or_else(|| {
+                                format!("TIFF tag 0x{:04X} byte count overflow", entry.tag_id)
+                            })?,
+                    )
+                    .map_err(|_| format!("TIFF tag 0x{:04X} is too large", entry.tag_id))?;
+                    let value = entry.padded_value(byte_count);
+                    if byte_count <= 4 {
+                        encoded.extend_from_slice(&value);
+                    } else {
+                        let aligned_offset = align_offset(data_offset);
+                        let padding = usize::try_from(aligned_offset - data_offset)
+                            .expect("alignment padding should fit usize");
+                        data_area.resize(data_area.len() + padding, 0);
+                        data_offset = aligned_offset;
+                        endian.write_u32(&mut encoded, data_offset);
+                        data_area.extend_from_slice(&value);
+                        data_offset = checked_add_offset(data_offset, value.len())?;
+                    }
+                }
+            }
+        }
+
+        endian.write_u32(&mut encoded, next_ifd_offset);
+        encoded.extend_from_slice(&data_area);
+        Ok(encoded)
+    }
+}
+
+#[derive(Debug, Clone)]
+enum PreserveTiffWriteEntry {
+    Raw(PreserveTiffRawEntry),
+    Value(PreserveTiffValueEntry),
+}
+
+impl PreserveTiffWriteEntry {
+    fn tag_id(&self) -> u16 {
+        match self {
+            Self::Raw(entry) => entry.tag_id,
+            Self::Value(entry) => entry.tag_id,
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+struct PreserveTiffRawEntry {
+    tag_id: u16,
+    type_id: u16,
+    count: u32,
+    value_or_offset: [u8; 4],
+}
+
+#[derive(Debug, Clone)]
+struct PreserveTiffValueEntry {
+    tag_id: u16,
+    type_id: u16,
+    count: u32,
+    value: Vec<u8>,
+}
+
+impl PreserveTiffValueEntry {
+    fn from_writable_tag(tag: &WritableExifTag, endian: PreserveTiffEndian) -> Self {
+        Self {
+            tag_id: tag.as_u16(),
+            type_id: tag.format().as_u16(),
+            count: tag.number_of_components(),
+            value: tag.value_as_u8_vec(&endian.writable_endian()),
+        }
+    }
+
+    fn bytes_per_component(&self) -> u32 {
+        match self.type_id {
+            1 | 2 | 6 | 7 => 1,
+            3 | 8 => 2,
+            4 | 9 | 11 | 13 => 4,
+            5 | 10 | 12 => 8,
+            _ => 1,
+        }
+    }
+
+    fn padded_value(&self, byte_count: usize) -> Vec<u8> {
+        let mut value = self.value.clone();
+        value.resize(byte_count.max(4), 0);
+        value
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+enum PreserveTiffEndian {
+    Little,
+    Big,
+}
+
+impl PreserveTiffEndian {
+    fn from_header(bytes: &[u8]) -> Result<Self, String> {
+        match bytes.get(..2) {
+            Some(b"II") => Ok(Self::Little),
+            Some(b"MM") => Ok(Self::Big),
+            _ => Err("unsupported TIFF byte order".to_string()),
+        }
+    }
+
+    fn writable_endian(self) -> WritableEndian {
+        match self {
+            Self::Little => WritableEndian::Little,
+            Self::Big => WritableEndian::Big,
+        }
+    }
+
+    fn read_u16_at(self, bytes: &[u8], offset: usize) -> Result<u16, String> {
+        let bytes = bytes
+            .get(offset..offset + 2)
+            .ok_or_else(|| "TIFF read exceeded file length".to_string())?;
+        Ok(match self {
+            Self::Little => u16::from_le_bytes(bytes.try_into().expect("slice is two bytes")),
+            Self::Big => u16::from_be_bytes(bytes.try_into().expect("slice is two bytes")),
+        })
+    }
+
+    fn read_u32_at(self, bytes: &[u8], offset: usize) -> Result<u32, String> {
+        let bytes = bytes
+            .get(offset..offset + 4)
+            .ok_or_else(|| "TIFF read exceeded file length".to_string())?;
+        Ok(self.read_u32_inline(bytes.try_into().expect("slice is four bytes")))
+    }
+
+    fn read_u32_inline(self, bytes: &[u8; 4]) -> u32 {
+        match self {
+            Self::Little => u32::from_le_bytes(*bytes),
+            Self::Big => u32::from_be_bytes(*bytes),
+        }
+    }
+
+    fn write_u16(self, output: &mut Vec<u8>, value: u16) {
+        output.extend_from_slice(&match self {
+            Self::Little => value.to_le_bytes(),
+            Self::Big => value.to_be_bytes(),
+        });
+    }
+
+    fn write_u32(self, output: &mut Vec<u8>, value: u32) {
+        output.extend_from_slice(&match self {
+            Self::Little => value.to_le_bytes(),
+            Self::Big => value.to_be_bytes(),
+        });
+    }
+
+    fn write_u32_at(self, output: &mut [u8], offset: usize, value: u32) -> Result<(), String> {
+        let bytes = match self {
+            Self::Little => value.to_le_bytes(),
+            Self::Big => value.to_be_bytes(),
+        };
+        let destination = output
+            .get_mut(offset..offset + 4)
+            .ok_or_else(|| "TIFF write exceeded file length".to_string())?;
+        destination.copy_from_slice(&bytes);
+        Ok(())
+    }
+}
+
+fn align_offset(offset: u32) -> u32 {
+    offset + ((4 - offset % 4) % 4)
+}
+
+fn checked_next_offset(offset: u32, length: usize) -> Result<u32, String> {
+    checked_add_offset(offset, length).map(align_offset)
+}
+
+fn checked_add_offset(offset: u32, length: usize) -> Result<u32, String> {
+    let length = u32::try_from(length).map_err(|_| "TIFF encoded data is too large".to_string())?;
+    offset
+        .checked_add(length)
+        .ok_or_else(|| "TIFF offset overflow".to_string())
 }
 
 #[derive(Debug, Clone)]
@@ -10512,6 +11097,97 @@ mod tests {
     }
 
     #[test]
+    fn write_pyramid_tiff_falls_back_and_preserves_image_offsets() {
+        let directory = temporary_test_directory("write-pyramid-tiff-fallback");
+        let image = directory.join("image.tif");
+        let offsets = write_synthetic_pyramid_tiff(&image);
+        let little_error = WritableMetadata::new_from_path(&image)
+            .expect_err("little_exif should not decode type 13 SubIFD offsets");
+        assert!(
+            little_error
+                .to_string()
+                .contains("Illegal format value: 13")
+        );
+        let args = default_write_args();
+        let tags = vec![
+            WriteTag {
+                name: "Model".to_string(),
+                value: YamlValue::String("Fallback Model".to_string()),
+            },
+            WriteTag {
+                name: "DateTimeOriginal".to_string(),
+                value: YamlValue::String("2026-06-15".to_string()),
+            },
+        ];
+
+        let result = apply_tags_to_image(&image, &tags, false, &args, None);
+
+        assert!(result.errors.is_empty(), "{:?}", result.errors);
+        assert_eq!(result.written, 2);
+        assert_eq!(
+            exif_ascii_field_value(&image, Tag::Model).as_deref(),
+            Some("Fallback Model")
+        );
+        assert!(exif_tag_names(&image).contains("DateTimeOriginal"));
+        assert_eq!(tiff_ifd0_entry_type(&image, 0x014a), 13);
+        assert_eq!(
+            tiff_ifd0_u32_entry_value(&image, 0x014a),
+            offsets.sub_ifd_offset
+        );
+        assert_eq!(
+            tiff_ifd0_u32_entry_value(&image, 0x0111),
+            offsets.pixel_offset
+        );
+
+        let _ = std::fs::remove_dir_all(directory);
+    }
+
+    #[test]
+    fn write_pyramid_tiff_no_overwrite_uses_readable_metadata() {
+        let directory = temporary_test_directory("write-pyramid-tiff-no-overwrite");
+        let image = directory.join("image.tif");
+        write_synthetic_pyramid_tiff(&image);
+        let args = WriteArgs {
+            no_overwrite: true,
+            ..default_write_args()
+        };
+        let tags = vec![WriteTag {
+            name: "Make".to_string(),
+            value: YamlValue::String("New Make".to_string()),
+        }];
+
+        let result = apply_tags_to_image(&image, &tags, false, &args, None);
+
+        assert!(result.errors.is_empty(), "{:?}", result.errors);
+        assert_eq!(result.written, 0);
+        assert_eq!(result.skipped, vec!["Make already exists"]);
+        assert_eq!(
+            exif_ascii_field_value(&image, Tag::Make).as_deref(),
+            Some("OriginalMake")
+        );
+
+        let _ = std::fs::remove_dir_all(directory);
+    }
+
+    #[test]
+    fn tiff_preserve_writer_rejects_bigtiff() {
+        let directory = temporary_test_directory("write-bigtiff-unsupported");
+        let image = directory.join("image.tif");
+        std::fs::write(
+            &image,
+            [b'I', b'I', b'+', 0, 8, 0, 0, 0, 16, 0, 0, 0, 0, 0, 0, 0],
+        )
+        .expect("synthetic BigTIFF header should be written");
+
+        let error = tiff_preserve_write_tags(&image, &[WritableExifTag::Make("Nikon".to_string())])
+            .expect_err("BigTIFF should be rejected");
+
+        assert!(error.contains("BigTIFF is not supported"));
+
+        let _ = std::fs::remove_dir_all(directory);
+    }
+
+    #[test]
     fn write_safety_snapshot_restores_when_unrelated_tag_disappears() {
         let directory = temporary_test_directory("write-safety-rollback");
         let image = directory.join("image.jpg");
@@ -13535,6 +14211,44 @@ frames:
             .collect()
     }
 
+    fn exif_ascii_field_value(image: &Path, tag: Tag) -> Option<String> {
+        read_metadata(image)
+            .expect("EXIF metadata should be readable")
+            .exif
+            .fields()
+            .find(|field| field.tag == tag)
+            .and_then(|field| match &field.value {
+                Value::Ascii(values) => values.first().map(|bytes| {
+                    String::from_utf8_lossy(bytes)
+                        .trim_end_matches('\0')
+                        .to_string()
+                }),
+                _ => None,
+            })
+    }
+
+    fn tiff_ifd0_entry_type(image: &Path, tag_id: u16) -> u16 {
+        tiff_ifd0_raw_entry(image, tag_id).type_id
+    }
+
+    fn tiff_ifd0_u32_entry_value(image: &Path, tag_id: u16) -> u32 {
+        let bytes = std::fs::read(image).expect("TIFF should be readable");
+        let endian = PreserveTiffEndian::from_header(&bytes).expect("TIFF endian should parse");
+        endian.read_u32_inline(&tiff_ifd0_raw_entry(image, tag_id).value_or_offset)
+    }
+
+    fn tiff_ifd0_raw_entry(image: &Path, tag_id: u16) -> PreserveTiffRawEntry {
+        let file = PreserveTiffFile::read(image).expect("preserve TIFF parser should read image");
+        file.ifd0
+            .entries
+            .into_iter()
+            .find_map(|entry| match entry {
+                PreserveTiffWriteEntry::Raw(entry) if entry.tag_id == tag_id => Some(entry),
+                _ => None,
+            })
+            .unwrap_or_else(|| panic!("TIFF IFD0 tag 0x{tag_id:04X} should exist"))
+    }
+
     fn assert_privacy_file_timestamps(image: &Path) {
         let metadata = std::fs::metadata(image).expect("image metadata should be readable");
         let expected = privacy_file_timestamp();
@@ -13663,6 +14377,107 @@ frames:
         data.extend_from_slice(&[0x80, 0x00, 0x00, 0x00]);
 
         std::fs::write(path, data).expect("synthetic TIFF should be written");
+    }
+
+    #[derive(Debug, Clone, Copy)]
+    struct SyntheticPyramidTiffOffsets {
+        pixel_offset: u32,
+        sub_ifd_offset: u32,
+    }
+
+    fn write_synthetic_pyramid_tiff(path: &Path) -> SyntheticPyramidTiffOffsets {
+        let mut entries = vec![
+            test_tiff_long_entry_data(0x0100, 64),
+            test_tiff_long_entry_data(0x0101, 32),
+            test_tiff_short_values_entry_data(0x0102, &[8, 8, 8]),
+            test_tiff_short_entry_data(0x0103, 1),
+            test_tiff_short_entry_data(0x0106, 2),
+            test_tiff_ascii_entry_data(0x010f, b"OriginalMake\0"),
+            test_tiff_ascii_entry_data(0x0110, b"OriginalModel\0"),
+            test_tiff_long_entry_data(0x0111, 0),
+            test_tiff_short_entry_data(0x0115, 3),
+            test_tiff_long_entry_data(0x0116, 1),
+            test_tiff_long_entry_data(0x0117, 3),
+            test_tiff_rational_entry_data(0x011a, 72, 1),
+            test_tiff_rational_entry_data(0x011b, 72, 1),
+            test_tiff_short_entry_data(0x0128, 2),
+            test_tiff_ifd_offset_entry_data(0x014a, 0),
+        ];
+        entries.sort_by_key(|entry| entry.0);
+
+        let base_data_offset = 8 + 2 + entries.len() * 12 + 4;
+        let offset_data_len = entries
+            .iter()
+            .filter(|entry| entry.3.len() > 4)
+            .map(|entry| entry.3.len())
+            .sum::<usize>();
+        let pixel_offset = (base_data_offset + offset_data_len) as u32;
+        let pixel_data = vec![0x10, 0x20, 0x30];
+        let sub_ifd_offset = align_offset(pixel_offset + pixel_data.len() as u32);
+        for entry in &mut entries {
+            match entry.0 {
+                0x0111 => entry.3 = pixel_offset.to_be_bytes().to_vec(),
+                0x014a => entry.3 = sub_ifd_offset.to_be_bytes().to_vec(),
+                _ => {}
+            }
+        }
+
+        let mut data = vec![0x4d, 0x4d, 0x00, 0x2a, 0x00, 0x00, 0x00, 0x08];
+        data.extend_from_slice(&(entries.len() as u16).to_be_bytes());
+
+        let mut offset_chunks = Vec::new();
+        let mut current_offset = base_data_offset as u32;
+        for (tag, type_id, count, value) in entries {
+            data.extend_from_slice(&tag.to_be_bytes());
+            data.extend_from_slice(&type_id.to_be_bytes());
+            data.extend_from_slice(&count.to_be_bytes());
+            if value.len() <= 4 {
+                data.extend_from_slice(&value);
+                data.resize(data.len() + (4 - value.len()), 0);
+            } else {
+                data.extend_from_slice(&current_offset.to_be_bytes());
+                current_offset += value.len() as u32;
+                offset_chunks.push(value);
+            }
+        }
+        data.extend_from_slice(&[0, 0, 0, 0]);
+        for chunk in offset_chunks {
+            data.extend_from_slice(&chunk);
+        }
+        assert_eq!(data.len(), pixel_offset as usize);
+        data.extend_from_slice(&pixel_data);
+        data.resize(sub_ifd_offset as usize, 0);
+        append_synthetic_sub_ifd(&mut data);
+
+        std::fs::write(path, data).expect("synthetic pyramid TIFF should be written");
+
+        SyntheticPyramidTiffOffsets {
+            pixel_offset,
+            sub_ifd_offset,
+        }
+    }
+
+    fn append_synthetic_sub_ifd(data: &mut Vec<u8>) {
+        let mut entries = vec![
+            test_tiff_long_entry_data(0x0100, 32),
+            test_tiff_long_entry_data(0x0101, 16),
+            test_tiff_short_entry_data(0x0103, 1),
+            test_tiff_short_entry_data(0x0106, 2),
+        ];
+        entries.sort_by_key(|entry| entry.0);
+        data.extend_from_slice(&(entries.len() as u16).to_be_bytes());
+        for (tag, type_id, count, value) in entries {
+            data.extend_from_slice(&tag.to_be_bytes());
+            data.extend_from_slice(&type_id.to_be_bytes());
+            data.extend_from_slice(&count.to_be_bytes());
+            data.extend_from_slice(&value);
+            data.resize(data.len() + (4 - value.len()), 0);
+        }
+        data.extend_from_slice(&[0, 0, 0, 0]);
+    }
+
+    fn test_tiff_ifd_offset_entry_data(tag: u16, value: u32) -> (u16, u16, u32, Vec<u8>) {
+        (tag, 13, 1, value.to_be_bytes().to_vec())
     }
 
     fn test_tiff_ascii_entry_data(tag: u16, value: &[u8]) -> (u16, u16, u32, Vec<u8>) {
