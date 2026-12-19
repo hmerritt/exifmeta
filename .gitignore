@@ -16,6 +16,8 @@ cities1000.zip
 !examples/*png
 !examples/*tif
 !assets/icon.png
+!src/tests/fixtures/*.jpg
+!src/tests/fixtures/*.tif
 
 # metadata files linguring around
 metadata.yml

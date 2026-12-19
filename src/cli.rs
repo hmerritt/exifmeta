@@ -28,7 +28,7 @@ pub enum Command {
     #[command(about = "Writes EXIF tags defined in metadata.yml to target image files")]
     Write(WriteArgs),
 
-    #[command(about = "Tool to remove all (or a select few) EXIF tags from target image files")]
+    #[command(about = "Remove EXIF tags while preserving protected image data")]
     Strip(StripArgs),
 
     #[command(about = "Interactively browse folders and read image EXIF tags")]
@@ -71,7 +71,7 @@ pub struct WriteArgs {
     #[arg(
         long,
         conflicts_with_all = ["keep", "remove", "privacy"],
-        help = "Remove existing EXIF data before adding new data"
+        help = "Remove unprotected EXIF tags before adding new data"
     )]
     pub strip: bool,
 
@@ -80,7 +80,7 @@ pub struct WriteArgs {
         value_delimiter = ',',
         value_name = "TAGS",
         conflicts_with = "privacy",
-        help = "Strip all EXIF tags except the comma-separated tag names before adding new data"
+        help = "Keep protected tags and these comma-separated EXIF tags before writing"
     )]
     pub keep: Vec<String>,
 
@@ -131,7 +131,7 @@ pub struct StripArgs {
         value_delimiter = ',',
         value_name = "TAGS",
         conflicts_with = "privacy",
-        help = "Strip all EXIF tags except the comma-separated tag names"
+        help = "Keep protected tags and these comma-separated EXIF tags"
     )]
     pub keep: Vec<String>,
 
@@ -155,7 +155,7 @@ pub struct StripArgs {
     #[arg(long, help = "Find image files across all subdirectories")]
     pub recursive: bool,
 
-    #[arg(long, help = "Verify that no EXIF metadata remains after stripping")]
+    #[arg(long, help = "Verify that the selected EXIF tags were removed")]
     pub verify: bool,
 
     #[arg(
@@ -232,7 +232,7 @@ mod tests {
             "Checks metadata.yml file is valid",
             "Read an image file's EXIF tags",
             "Writes EXIF tags defined in metadata.yml to target image files",
-            "Tool to remove all (or a select few) EXIF tags from target image files",
+            "Remove EXIF tags while preserving protected image data",
             "Interactively browse folders and read image EXIF tags",
         ];
 

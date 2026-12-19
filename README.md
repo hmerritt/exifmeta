@@ -50,7 +50,7 @@ scoop install exifmeta
 | [`check`](#check)             | Checks `metadata.yml` file is valid                                    |
 | [`read`](#read)               | Read an image file's EXIF tags                                         |
 | [`write`](#write)             | Writes EXIF tags defined in `metadata.yml` to target image files       |
-| [`strip`](#strip)             | Tool to remove all (or a select few) EXIF tags from target image files |
+| [`strip`](#strip)             | Remove EXIF tags while preserving protected image data                 |
 | [`interactive`](#interactive) | Interactively read/write EXIF tags and traverse different folders      |
 
 ### Flags
@@ -59,14 +59,14 @@ scoop install exifmeta
 | :--------------- | :----------------------------------------------------------------------------------------------------------------------------------------- |
 | `--dry-run`      | Runs the program in 'simulation' mode, without making any changes to any files                                                             |
 | `--jobs N`       | Limit simultaneous writes to N files. Use `--jobs 1` for sequential writes. |
-| `--strip`        | With `write`, remove all existing EXIF data from each file before adding new data                                                          |
+| `--strip`        | With `write`, remove unprotected EXIF tags before adding new data |
 | `--no-overwrite` | Prevents overwriting exif data if there is already data there                                                                              |
 | `--datetime-offset` | With `write`, stagger DateTimeOriginal and CreateDate by one second per written file and update file create/modify timestamps          |
 | `--extensions`   | Restricts processing to specified file typologies to prevent the script from attempting to modify unsupported binaries (e.g., -e jpg,tiff) |
 | `--recursive`    | Find image files across all subdirectories, applying the root configuration to nested image repositories                                   |
-| `--verify`       | Re-read images after `strip` and fail if EXIF metadata remains                                                                             |
-| `--keep`         | With `write` or `strip`, remove all EXIF tags except the comma-separated tag names                                                         |
-| `--remove`       | With `write` or `strip`, remove the comma-separated tag names; can combine with `--keep` or `--privacy` and takes precedence               |
+| `--verify`       | With `strip`, check that the selected tags were removed. This does not decode the image. |
+| `--keep`         | Keep protected tags and the specified comma-separated tag names |
+| `--remove`       | Remove the named tags. Overrides `--keep` and `--privacy` for unprotected tags. |
 | `--privacy`      | With `write` or `strip`, remove known privacy-sensitive EXIF tags while keeping harmless technical and unknown tags                        |
 
 ### Supported Image File Formats
@@ -169,13 +169,13 @@ exifmeta read "10.tif"
 
 Remove EXIF tags from images.
 
-This removes EXIF from all images in the current directory:
+Running `strip` without a target processes all supported images in the current directory.
 
 ```sh
 exifmeta strip
 ```
 
-You can also keep/remove specific EXIF tags, but keep a select few:
+Use `--keep` to retain selected tags or `--remove` to delete specific tags.
 
 ```sh
 exifmeta strip --keep "Make,Model,LensMake,LensModel"
@@ -185,11 +185,19 @@ exifmeta strip --keep "Make,Model,LensMake,LensModel"
 exifmeta strip --remove "GPSLatitude,GPSLongitude"
 ```
 
-A special flag `--privacy` exists to only strip all identifiable tags (such as all GPS tags):
+Use `--privacy` to remove known identifying tags such as GPS coordinates.
 
 ```sh
 exifmeta strip --privacy
 ```
+
+#### Image safety
+
+Both `strip` and `write` preserve JPEG orientation and TIFF fields needed for decoding, color and layout. These fields can remain after `--verify` succeeds. Explicit attempts to remove a protected field fail. To change orientation deliberately, write an `Orientation` value from 1 through 8.
+
+An image stack can store its dimensions or channel colors in metadata. If an edit would delete or replace recognized stack information, including an ImageJ description, exifmeta rejects that file. This also applies to `--privacy`. Use a stack-aware editor to review sensitive information in a structured description.
+
+JPEG edits preserve the image streams and update supported MPF indexes. An invalid index or an EXIF segment over 65,535 bytes causes the edit to fail before writing. When a write includes a removal option, an invalid tag value also stops the edit for that file before stripping.
 
 ### `interactive`
 

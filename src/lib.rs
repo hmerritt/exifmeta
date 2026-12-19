@@ -42,6 +42,7 @@ use serde_yaml::{Mapping, Value as YamlValue};
 use std::os::windows::fs::FileTimesExt;
 
 pub mod cli;
+mod jpeg;
 mod jxl;
 mod tiff_edit;
 pub mod version;
@@ -5477,6 +5478,10 @@ fn normalized_strip_tag_aliases(name: &str) -> Vec<String> {
             .into_iter()
             .map(normalized_strip_tag_name)
             .collect(),
+        "lercparameters" => vec!["lercparameters".into(), "0xc5f2".into()],
+        "transferfunction" => vec!["transferfunction".into(), "0x012d".into()],
+        "whitepoint" => vec!["whitepoint".into(), "0x013e".into()],
+        "primarychromaticities" => vec!["primarychromaticities".into(), "0x013f".into()],
         "icc" | "iccprofile" | "intercolorprofile" => ["ICCProfile", "0x8773"]
             .into_iter()
             .map(normalized_strip_tag_name)
@@ -5538,8 +5543,10 @@ fn strip_metadata_from_image(
     mode: &StripMode,
 ) -> StripFileResult {
     let mut result = StripFileResult::default();
-    if is_tiff_image(image) {
-        return tiff_edit::strip(image, dry_run, verify, mode);
+    match detect_file_kind(image).file_type {
+        "TIFF" => return tiff_edit::strip(image, dry_run, verify, mode),
+        "JPEG" => return jpeg::strip(image, dry_run, verify, mode),
+        _ => {}
     }
     let before = match read_metadata(image) {
         Ok(metadata) => Some(metadata),
@@ -5801,10 +5808,6 @@ fn strip_tag_display(field: &Field) -> String {
     }
 }
 
-fn is_tiff_image(image: &Path) -> bool {
-    detect_file_kind(image).file_type == "TIFF"
-}
-
 fn is_required_tiff_structural_field(field: &Field) -> bool {
     field.tag.context() == Context::Tiff
         && (TIFF_VISUAL_STRUCTURAL_TAG_IDS.contains(&field.tag.number())
@@ -5849,7 +5852,10 @@ const TIFF_VISUAL_STRUCTURAL_TAG_IDS: &[u16] = &[
     0x0124, // T4Options
     0x0125, // T6Options
     0x0128, // ResolutionUnit
+    0x012D, // TransferFunction
     0x013D, // Predictor
+    0x013E, // WhitePoint
+    0x013F, // PrimaryChromaticities
     0x0140, // ColorMap
     0x0142, // TileWidth
     0x0143, // TileLength
@@ -5873,6 +5879,7 @@ const TIFF_VISUAL_STRUCTURAL_TAG_IDS: &[u16] = &[
     0x0213, // YCbCrPositioning
     0x0214, // ReferenceBlackWhite
     0x8773, // ICC profile
+    0xC5F2, // LercParameters (version and secondary compression)
 ];
 
 fn writable_group_from_context(context: Context) -> Option<ExifTagGroup> {
@@ -6732,7 +6739,13 @@ fn apply_write(
         }
     }
 
-    let mut tiff = if is_tiff_image(image) {
+    // Partial writes are allowed for independent additions, but a failed
+    // replacement must never leave just the destructive half of the edit.
+    if !result.errors.is_empty() || (strip_mode.is_some() && !result.invalid_tags.is_empty()) {
+        return result;
+    }
+    let kind = detect_file_kind(image).file_type;
+    let mut tiff = if kind == "TIFF" {
         match tiff_edit::Edit::open(image) {
             Ok(edit) => Some(edit),
             Err(error) => {
@@ -6745,7 +6758,22 @@ fn apply_write(
     } else {
         None
     };
-    let safety_snapshot = if dry_run || writable_tags.is_empty() || tiff.is_some() {
+    let mut jpeg_strip = StripFileResult::default();
+    // A planning-only dry run can count additions without an existing image.
+    let plan_only = dry_run && strip_mode.is_none() && matches!(image.try_exists(), Ok(false));
+    let (jpeg, jpeg_metadata) = if kind == "JPEG" && !plan_only {
+        match jpeg::Edit::prepare(image, strip_mode, &mut jpeg_strip) {
+            Ok((edit, metadata)) => (Some(edit), Some(metadata)),
+            Err(error) => {
+                result.errors.push(error);
+                return result;
+            }
+        }
+    } else {
+        (None, None)
+    };
+    let safety_snapshot = if dry_run || writable_tags.is_empty() || tiff.is_some() || jpeg.is_some()
+    {
         None
     } else {
         match WriteSafetySnapshot::from_image(image, strip_mode) {
@@ -6761,6 +6789,7 @@ fn apply_write(
         let error_count_before_strip = result.errors.len();
         let strip_result = match &mut tiff {
             Some(edit) => edit.remove(strip_mode),
+            None if jpeg.is_some() => jpeg_strip,
             None => strip_metadata_from_image(image, dry_run, false, strip_mode),
         };
         result.strip_attempted = true;
@@ -6778,7 +6807,7 @@ fn apply_write(
         }
     }
 
-    // Non-TIFF writers can reuse the snapshot as input unless stripping
+    // The remaining formats can reuse the snapshot unless stripping
     // already changed the on-disk metadata.
     let buffered = match (&safety_snapshot, strip_mode) {
         (Some(snapshot), None) => {
@@ -6786,13 +6815,15 @@ fn apply_write(
         }
         _ => None,
     };
-    let mut metadata = tiff.is_none().then(|| {
-        match buffered {
+    let mut metadata = if tiff.is_some() || jpeg.is_some() {
+        jpeg_metadata
+    } else {
+        let existing = match buffered {
             Some((bytes, format)) => WritableMetadata::new_from_vec(bytes, format),
             None => WritableMetadata::new_from_path(image),
-        }
-        .unwrap_or_else(|_| WritableMetadata::new())
-    });
+        };
+        Some(existing.unwrap_or_else(|_| WritableMetadata::new()))
+    };
     let replaces_non_custom_user_comment = if custom_tags.is_empty() {
         false
     } else if let Some(edit) = &tiff {
@@ -6851,16 +6882,19 @@ fn apply_write(
             .any(|tag| writable_tag_name(tag) == Some(timestamp.source_tag))
     });
 
-    if dry_run {
+    let saved = if let Some(edit) = tiff {
+        edit.write(image, &pending_write_tags, dry_run)
+    } else if let Some(edit) = jpeg {
+        edit.commit(
+            image,
+            metadata.as_ref().expect("JPEG metadata"),
+            &pending_write_tags,
+            strip_mode,
+            result.stripped,
+            dry_run,
+        )
+    } else if dry_run || pending_written == 0 {
         result.written = pending_written;
-        return result;
-    }
-
-    let saved = if let Some(mut edit) = tiff {
-        edit.file.apply_writable_tags(&pending_write_tags);
-        edit.commit(image, |_| Ok(()))
-            .map_err(|error| format!("failed to write EXIF metadata: {error}"))
-    } else if pending_written == 0 {
         return result;
     } else {
         let snapshot = safety_snapshot
@@ -6881,9 +6915,19 @@ fn apply_write(
     match saved {
         Ok(()) => {
             result.written = pending_written;
-            apply_datetime_offset_file_timestamp(image, file_timestamp_after_write, &mut result);
+            if !dry_run {
+                apply_datetime_offset_file_timestamp(
+                    image,
+                    file_timestamp_after_write,
+                    &mut result,
+                );
+            }
         }
-        Err(error) => result.errors.push(error),
+        Err(error) => {
+            result.stripped = false;
+            result.removed_tags = 0;
+            result.errors.push(error);
+        }
     }
 
     result
@@ -7929,7 +7973,7 @@ impl PreserveTiffIfd {
     }
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 enum PreserveTiffWriteEntry {
     Raw(PreserveTiffRawEntry),
     Value(PreserveTiffValueEntry),
@@ -8843,7 +8887,13 @@ fn writable_exif_tag(name: &str, value: &YamlValue) -> Option<WritableExifTag> {
         "MeteringMode" => WritableExifTag::MeteringMode(vec![yaml_u16(value)?]),
         "Model" => WritableExifTag::Model(yaml_string(value)?),
         "ModifyDate" => WritableExifTag::ModifyDate(yaml_datetime(value)?),
-        "Orientation" => WritableExifTag::Orientation(vec![yaml_u16(value)?]),
+        "Orientation" => {
+            let orientation = yaml_string(value)?.parse::<u16>().ok()?;
+            if !(1..=8).contains(&orientation) {
+                return None;
+            }
+            WritableExifTag::Orientation(vec![orientation])
+        }
         "Software" => WritableExifTag::Software(yaml_string(value)?),
         "WhiteBalance" => WritableExifTag::WhiteBalance(vec![yaml_u16(value)?]),
         _ => return None,
@@ -8995,6 +9045,7 @@ fn rational_with_denominator(value: f64, denominator: u32) -> uR64 {
 
 #[cfg(test)]
 mod tests {
+    mod image_safety;
     mod tiff_reuse;
     use super::*;
 

@@ -31,9 +31,13 @@ pub(super) fn strip(path: &Path, dry_run: bool, verify: bool, mode: &StripMode) 
     };
     match edit.commit(path, check) {
         Ok(()) => result.verified = verify,
-        Err(error) => result
-            .errors
-            .push(format!("failed to strip TIFF metadata: {error}")),
+        Err(error) => {
+            result.stripped = false;
+            result.removed_tags = 0;
+            result
+                .errors
+                .push(format!("failed to strip TIFF metadata: {error}"));
+        }
     }
     result
 }
@@ -67,9 +71,64 @@ impl Edit {
             } else {
                 self.file.remove_targets(&targets);
             }
-            result.stripped = mode.is_full_strip() || !targets.is_empty();
+            if let Err(error) = self.check_layout() {
+                result.errors.push(error);
+            } else {
+                result.stripped = mode.is_full_strip() || !targets.is_empty();
+            }
+        }
+        if !result.errors.is_empty() {
+            result.removed_tags = 0;
         }
         result
+    }
+
+    pub(super) fn write(
+        mut self,
+        path: &Path,
+        tags: &[WritableExifTag],
+        dry_run: bool,
+    ) -> Result<(), String> {
+        self.file.apply_writable_tags(tags);
+        self.check_layout()?;
+        if dry_run {
+            return Ok(());
+        }
+        self.commit(path, |_| Ok(()))
+            .map_err(|error| format!("failed to write EXIF metadata: {error}"))
+    }
+
+    // ImageJ can store an entire stack behind one directory. Its description
+    // and private metadata are needed to find planes and interpret channels.
+    // Reject destructive edits instead of silently retaining private text.
+    fn check_layout(&self) -> Result<(), String> {
+        const IJ_BYTE_COUNTS: u16 = 50838;
+        const IJ_METADATA: u16 = 50839;
+        for (old, new) in self.before.iter().zip(&self.file.ifds) {
+            for entry in &old.ifd.entries {
+                let id = entry.tag_id();
+                if !matches!(id, 270 | IJ_BYTE_COUNTS | IJ_METADATA)
+                    || new.ifd.entries.contains(entry)
+                {
+                    continue;
+                }
+                if id == Tag::ImageDescription.number() {
+                    let bytes = self.file.value(entry)?.value;
+                    let text = bytes.trim_ascii_start();
+                    let structured = text.starts_with(b"ImageJ=")
+                        || text.starts_with(b"<OME")
+                        || (text.starts_with(b"<?xml") && text.windows(4).any(|s| s == b"<OME"))
+                        || (text.starts_with(b"{") && text.windows(7).any(|s| s == br#""shape""#));
+                    if !structured {
+                        continue;
+                    }
+                }
+                return Err(format!(
+                    "cannot remove or replace TIFF tag 0x{id:04X}: it describes the image stack or its channel colors"
+                ));
+            }
+        }
+        Ok(())
     }
 
     pub(super) fn contains(&self, tag: &WritableExifTag) -> bool {
