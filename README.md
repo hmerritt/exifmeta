@@ -58,6 +58,7 @@ scoop install exifmeta
 | Command          | Function                                                                                                                                   |
 | :--------------- | :----------------------------------------------------------------------------------------------------------------------------------------- |
 | `--dry-run`      | Runs the program in 'simulation' mode, without making any changes to any files                                                             |
+| `--jobs N`       | Limit simultaneous writes to N files. Use `--jobs 1` for sequential writes. |
 | `--strip`        | With `write`, remove all existing EXIF data from each file before adding new data                                                          |
 | `--no-overwrite` | Prevents overwriting exif data if there is already data there                                                                              |
 | `--datetime-offset` | With `write`, stagger DateTimeOriginal and CreateDate by one second per written file and update file create/modify timestamps          |
@@ -126,6 +127,17 @@ You can also write to one image:
 ```sh
 exifmeta write metadata.yml "10.tif"
 ```
+
+For a batch, `write` processes independent files in parallel. It uses up to eight workers by default, based on available CPU threads and memory. Use `--jobs` to set a different maximum. A single file runs directly.
+
+```sh
+exifmeta write metadata.yml --jobs 4
+exifmeta write metadata.yml --jobs 1
+```
+
+The memory estimate can lower the worker count even with an explicit limit. If two paths point to the same file or file identity is uncertain, the batch runs sequentially. Reports and timestamp offsets follow the resolved filename order, even when files finish out of order.
+
+For BigTIFF and ordinary writes to classic TIFF files of at least 8 MiB, `write` appends new metadata directories and updates the header. This avoids copying pixel data. Repeated writes can increase file size and leave earlier metadata in the file. Metadata replacement does not securely erase previous values.
 
 Use `--datetime-offset` to keep images with the same date in filename order when apps sort by capture time. Each file with metadata gets a one-second offset in the resolved write order, and the file create/modify timestamps are set to the same offset time:
 

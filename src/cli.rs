@@ -55,6 +55,13 @@ pub struct InteractiveArgs {
 
 #[derive(Debug, Clone, Args, PartialEq, Eq)]
 pub struct WriteArgs {
+    #[arg(
+        long,
+        value_name = "N",
+        help = "Maximum parallel writes (default: automatic, 1: sequential)"
+    )]
+    pub jobs: Option<std::num::NonZeroUsize>,
+
     #[arg(value_name = "METADATA_OR_TARGETS")]
     pub metadata_or_targets: Option<PathBuf>,
 
@@ -331,6 +338,18 @@ mod tests {
     #[test]
     fn rejects_write_flags_on_read() {
         assert!(Cli::try_parse_from(["exifmeta", "read", "image.jpg", "--recursive"]).is_err());
+    }
+
+    #[test]
+    fn write_jobs_must_be_positive() {
+        for invalid in ["0", "-1", "many"] {
+            assert!(Cli::try_parse_from(["exifmeta", "write", "--jobs", invalid]).is_err());
+        }
+        let cli = Cli::try_parse_from(["exifmeta", "write", "--jobs", "4"]).unwrap();
+        let Command::Write(args) = cli.command else {
+            panic!("expected write")
+        };
+        assert_eq!(args.jobs.unwrap().get(), 4);
     }
 
     #[test]

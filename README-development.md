@@ -22,6 +22,19 @@ Development and testing can be Windows, Linux, and macOS.
 rustup toolchain install stable
 ```
 
+### Benchmarking writes
+
+Build the release binary and put ExifTool on your path. The benchmark copies the input images into a fresh temporary directory for each run. It times the whole command with output captured, then checks the saved Make and Model with ExifTool. It reports the median, range and files per second.
+
+```sh
+cargo build --release --locked
+python tools/benchmark_write.py target/release/exifmeta photo.jpg --count 1000
+python tools/benchmark_write.py target/release/exifmeta photo.jpg --count 1000 --jobs 1
+python tools/benchmark_write.py target/release/exifmeta scan.tif
+```
+
+On Windows, use `target/release/exifmeta.exe`. Pass several images to cycle through a mix of formats. Use `--scratch` to select the volume and `--repeat` to change the default of three runs. Allow space for a full batch of copies. Compare the same inputs on the same volume and check image integrity separately, especially when changing a container writer.
+
 ### GeoNames database generation
 
 `tools/geonames_to_sqlite.py` converts the GeoNames `cities1000.txt` dump into the compact SQLite database used for location lookups.

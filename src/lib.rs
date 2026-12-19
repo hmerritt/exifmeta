@@ -1,10 +1,10 @@
 use std::collections::{BTreeMap, HashSet};
 use std::fs::{self, File, FileTimes, Metadata, OpenOptions};
-use std::io::{self, BufReader, Read, Seek, SeekFrom, Write};
+use std::io::{self, BufRead, BufReader, IsTerminal, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::ptr::NonNull;
 use std::sync::{
-    Arc,
+    Arc, Mutex,
     atomic::{AtomicBool, Ordering},
     mpsc::{self, Receiver, Sender},
 };
@@ -22,6 +22,7 @@ use crossterm::terminal::{
 use exif::{Context, Error as ExifError, Exif, Field, Reader, Tag, Value};
 use little_exif::endian::Endian as WritableEndian;
 use little_exif::exif_tag::ExifTag as WritableExifTag;
+use little_exif::filetype::FileExtension;
 use little_exif::ifd::ExifTagGroup;
 use little_exif::metadata::Metadata as WritableMetadata;
 use little_exif::rational::uR64;
@@ -41,7 +42,10 @@ use serde_yaml::{Mapping, Value as YamlValue};
 use std::os::windows::fs::FileTimesExt;
 
 pub mod cli;
+mod jxl;
 pub mod version;
+mod webp;
+mod write_batch;
 
 pub use cli::{
     CheckArgs, Cli, Command, InteractiveArgs, NewArgs, ReadArgs, ReadFormat, StripArgs, WriteArgs,
@@ -1902,6 +1906,7 @@ fn interactive_write_args() -> WriteArgs {
         remove: Vec::new(),
         privacy: false,
         no_overwrite: false,
+        jobs: None,
         datetime_offset: false,
         extensions: Vec::new(),
         recursive: false,
@@ -2360,33 +2365,9 @@ fn rendered_line_count(value: &str, width: u16) -> usize {
 }
 
 fn read_metadata(image: &Path) -> Result<ReadMetadata, String> {
-    if is_bigtiff_image(image) {
-        return read_bigtiff_metadata(image);
-    }
-
-    let file = File::open(image)
-        .map_err(|error| format!("failed to open {}: {error}", image.display()))?;
-    let mut reader = BufReader::new(file);
     let mut warnings = Vec::new();
-
-    let exif = Reader::new()
-        .continue_on_error(true)
-        .read_from_container(&mut reader)
-        .or_else(|error| match error {
-            ExifError::NotFound(_) => Ok(empty_exif()),
-            error => error.distill_partial_result(|errors| {
-                warnings.extend(errors.into_iter().map(|error| error.to_string()));
-            }),
-        })
-        .map_err(|error| {
-            format!(
-                "failed to read EXIF metadata from {}: {error}",
-                image.display()
-            )
-        })?;
-
+    let exif = read_exif(image, &mut warnings, false)?;
     let file_info = ReadFileInfo::from_path(image, &exif)?;
-
     Ok(ReadMetadata {
         exif,
         warnings,
@@ -2394,24 +2375,42 @@ fn read_metadata(image: &Path) -> Result<ReadMetadata, String> {
     })
 }
 
-fn read_bigtiff_metadata(image: &Path) -> Result<ReadMetadata, String> {
-    let tiff = PreserveTiffFile::read(image).map_err(|error| {
-        format!(
-            "failed to read EXIF metadata from {}: {error}",
-            image.display()
-        )
-    })?;
-    let mut warnings = Vec::new();
-    let raw = tiff.to_classic_exif(&mut warnings).map_err(|error| {
-        format!(
-            "failed to read EXIF metadata from {}: {error}",
-            image.display()
-        )
-    })?;
-
-    let exif = Reader::new()
-        .continue_on_error(true)
-        .read_raw(raw)
+// Write verification needs only the fields, not the formatted file-info rows.
+fn read_exif(image: &Path, warnings: &mut Vec<String>, compact_tiff: bool) -> Result<Exif, String> {
+    let file = File::open(image)
+        .map_err(|error| format!("failed to open {}: {error}", image.display()))?;
+    let mut input = BufReader::new(file);
+    let header = input.fill_buf().map_err(|e| e.to_string())?;
+    let png = header.starts_with(b"\x89PNG\r\n\x1a\n");
+    let mut reader = Reader::new();
+    reader.continue_on_error(true);
+    let result = if compact_tiff || header.starts_with(b"II+\0") || header.starts_with(b"MM\0+") {
+        let tiff = PreserveTiffFile::read(image)?;
+        reader.read_raw(tiff.to_classic_exif(warnings)?)
+    } else if header.starts_with(&[0xff, 0x0a]) {
+        // A bare JPEG XL codestream cannot have metadata.
+        return Ok(empty_exif());
+    } else if header.starts_with(jxl::SIGNATURE) {
+        match jxl::exif(&mut input).map_err(|e| format!("invalid JPEG XL metadata: {e}"))? {
+            Some(raw) => reader.read_raw(raw),
+            None => return Ok(empty_exif()),
+        }
+    } else {
+        reader.read_from_container(&mut input)
+    };
+    // Older little_exif releases stored PNG EXIF in a compressed text
+    // profile. Include those fields in verification and selective removal.
+    let result = if png && matches!(result, Err(ExifError::NotFound(_))) {
+        match WritableMetadata::new_from_path(image) {
+            Ok(legacy) if !legacy.get_ifds().is_empty() => {
+                reader.read_raw(legacy.encode().map_err(|e| e.to_string())?)
+            }
+            _ => result,
+        }
+    } else {
+        result
+    };
+    result
         .or_else(|error| match error {
             ExifError::NotFound(_) => Ok(empty_exif()),
             error => error.distill_partial_result(|errors| {
@@ -2423,15 +2422,7 @@ fn read_bigtiff_metadata(image: &Path) -> Result<ReadMetadata, String> {
                 "failed to read EXIF metadata from {}: {error}",
                 image.display()
             )
-        })?;
-
-    let file_info = ReadFileInfo::from_path(image, &exif)?;
-
-    Ok(ReadMetadata {
-        exif,
-        warnings,
-        file_info,
-    })
+        })
 }
 
 fn empty_exif() -> Exif {
@@ -3995,7 +3986,7 @@ fn yaml_quoted_string(value: &str) -> String {
 }
 
 fn is_supported_image_file(path: &Path) -> bool {
-    detect_file_kind(path).file_type != "Unknown"
+    file_kind_from_extension(path).is_some() || detect_file_kind(path).file_type != "Unknown"
 }
 
 fn check_command(args: CheckArgs) -> Result<(), CliError> {
@@ -4563,6 +4554,14 @@ struct CheckReport {
 }
 
 fn check_metadata_file(metadata_path: &Path, yaml: &YamlValue) -> Result<CheckReport, String> {
+    validate_metadata(metadata_path, yaml, &mut LocationCache::default())
+}
+
+fn validate_metadata(
+    metadata_path: &Path,
+    yaml: &YamlValue,
+    geonames: &mut LocationCache,
+) -> Result<CheckReport, String> {
     let root = yaml
         .as_mapping()
         .ok_or_else(|| "metadata YAML root must be a mapping".to_string())?;
@@ -4583,7 +4582,7 @@ fn check_metadata_file(metadata_path: &Path, yaml: &YamlValue) -> Result<CheckRe
             YamlValue::Mapping(frames) => frames,
             _ => return Err("metadata YAML `frames` key must be a mapping".to_string()),
         };
-        let frame_report = check_frames_mapping(metadata_path, frames)?;
+        let frame_report = check_frames_mapping(metadata_path, frames, geonames)?;
         report
             .location_matches
             .extend(frame_report.location_matches);
@@ -4624,10 +4623,10 @@ struct FrameValidationReport {
 fn check_frames_mapping(
     metadata_path: &Path,
     frames: &Mapping,
+    geonames: &mut LocationCache,
 ) -> Result<FrameValidationReport, String> {
     let image_directory = path_parent_or_current(metadata_path);
     let image_files = supported_image_files_in_directory(image_directory)?;
-    let geonames = open_embedded_geonames_database()?;
     let frame_number_count = frames
         .keys()
         .filter(|key| frame_number_from_key(key).is_some())
@@ -4659,7 +4658,7 @@ fn check_frames_mapping(
             &mut frame_report.warnings,
             &mut frame_report.errors,
         );
-        collect_frame_tags(frame_value, &geonames, &mut frame_report)?;
+        collect_frame_tags(frame_value, geonames, &mut frame_report)?;
         report
             .location_matches
             .extend(frame_report.location_matches.clone());
@@ -4719,7 +4718,7 @@ fn check_frame_reference(
 
 fn collect_frame_tags(
     frame_value: &YamlValue,
-    geonames: &Connection,
+    geonames: &mut LocationCache,
     report: &mut FrameReport,
 ) -> Result<(), String> {
     match frame_value {
@@ -4748,7 +4747,7 @@ fn collect_frame_tags(
 
 fn collect_frame_tag_mapping(
     mapping: &Mapping,
-    geonames: &Connection,
+    geonames: &mut LocationCache,
     report: &mut FrameReport,
 ) -> Result<(), String> {
     check_tag_keys(mapping, "frames")?;
@@ -4809,15 +4808,14 @@ fn is_writable_standard_tag_name(name: &str) -> bool {
 
 fn check_location_value(
     value: &YamlValue,
-    geonames: &Connection,
+    geonames: &mut LocationCache,
     report: &mut FrameReport,
 ) -> Result<(), String> {
     let Some(location_name) = location_name_from_yaml(value, &mut report.warnings) else {
         return Ok(());
     };
 
-    let locations = locations_by_name(geonames, location_name)?;
-    if let Some(location) = locations.first() {
+    if let Some(location) = geonames.lookup(location_name)? {
         report.location_matches.push(LocationMatch {
             name: location.name.clone(),
             country_code: location.country_code.clone(),
@@ -4897,7 +4895,7 @@ fn supported_image_files_in_directory(directory: &Path) -> Result<Vec<PathBuf>, 
         }
     }
 
-    paths.sort_by_key(|path| file_name(path).to_ascii_lowercase());
+    paths.sort_by_cached_key(|path| file_name(path).to_ascii_lowercase());
     Ok(paths)
 }
 
@@ -5088,79 +5086,34 @@ fn write_command(dry_run: bool, args: WriteArgs) -> Result<(), String> {
         .map_err(|error| format!("failed to read {}: {error}", resolution.path.display()))?;
     let yaml = serde_yaml::from_str::<YamlValue>(&contents)
         .map_err(|error| format!("failed to parse {}: {error}", resolution.path.display()))?;
-    check_metadata_file(&resolution.path, &yaml)?;
+    let mut locations = LocationCache::default();
+    validate_metadata(&resolution.path, &yaml, &mut locations)?;
 
     let plan = build_write_plan(&resolution.path, &yaml, &targets)?;
     let mut summary = WriteSummary::default();
-    let mut output = WriteOutput {
+    let output = WriteOutput {
         metadata_path: resolution.path.clone(),
         dry_run,
         target_count: targets.len(),
         file_warnings: resolution.warnings,
+        #[cfg(test)]
         files: Vec::new(),
+        #[cfg(test)]
         skipped_files: Vec::new(),
     };
     summary.warnings += output.file_warnings.len();
-    let spinner = SpinnerPreset::random();
-
     print!("{}", format_write_metadata_output(&output));
     print!("{}", format_write_frames_heading());
     flush_stdout();
 
-    let mut datetime_offset_index = 0usize;
-    for image in targets {
-        let Some(frame) = plan.frame_for_image(&image) else {
-            summary.skipped_files += 1;
-            output.skipped_files.push(image);
-            print!(
-                "{}",
-                format_write_skipped_file_output(
-                    output
-                        .skipped_files
-                        .last()
-                        .expect("skipped file should exist")
-                )
-            );
-            flush_stdout();
-            continue;
-        };
-
-        let file_output = WriteFileOutput {
-            label: frame.label,
-            image,
-            result: WriteFileResult::default(),
-            elapsed_ms: 0,
-            dry_run,
-        };
-        print!("{}", format_write_file_header_output(&file_output));
-        flush_stdout();
-
-        let file_started = Instant::now();
-        let progress = TerminalSpinner::start(spinner, "writing metadata".to_string());
-        let offset_index = args.datetime_offset.then_some(datetime_offset_index);
-        if args.datetime_offset {
-            datetime_offset_index = datetime_offset_index.saturating_add(1);
-        }
-        let result = apply_tags_to_image_with_datetime_offset(
-            &file_output.image,
-            &frame.tags,
-            dry_run,
-            &args,
-            strip_mode.as_ref(),
-            offset_index,
-        );
-        progress.finish();
-        let elapsed_ms = file_started.elapsed().as_millis();
-        summary.add(&result);
-        let file_output = WriteFileOutput {
-            result,
-            elapsed_ms,
-            ..file_output
-        };
-        print!("{}", format_write_file_result_output(&file_output));
-        flush_stdout();
-        output.files.push(file_output);
-    }
+    let batch = write_batch::Batch {
+        plan,
+        args,
+        strip_mode,
+        dry_run,
+        locations: Mutex::new(locations),
+    };
+    batch.run(targets, &mut summary);
 
     summary.elapsed_ms = started.elapsed().as_millis();
     print!("{}", format_write_overview_output(&summary));
@@ -5622,6 +5575,16 @@ fn strip_metadata_from_image(
     if mode.is_full_strip() {
         let strip_result = if is_tiff {
             strip_tiff_full_metadata(image)
+        } else if before
+            .as_ref()
+            .is_some_and(|m| m.exif.fields().next().is_none() && m.warnings.is_empty())
+            && matches!(
+                detect_file_kind(image).file_type,
+                "JXL" | "AVIF" | "HEIC" | "HEIF"
+            )
+        {
+            // No EXIF item is a valid starting point for these containers.
+            Ok(())
         } else {
             WritableMetadata::file_clear_metadata(image).map_err(|error| error.to_string())
         };
@@ -5676,7 +5639,15 @@ fn strip_metadata_from_image(
                 }
             }
 
-            if let Err(error) = metadata.write_to_file(image) {
+            let write = persist_metadata(image, &metadata, None).or_else(|error| {
+                if !is_tiff {
+                    return Err(error);
+                }
+                tiff_preserve_remove_tags(image, &planned_removals).map_err(|fallback| {
+                    format!("{error}; preserving TIFF strip fallback failed: {fallback}")
+                })
+            });
+            if let Err(error) = write {
                 result
                     .errors
                     .push(format!("failed to write stripped EXIF metadata: {error}"));
@@ -5797,9 +5768,12 @@ fn strip_tiff_full_metadata(image: &Path) -> Result<(), String> {
     for (group, ifd_number, tag) in preserved_tags {
         metadata.get_ifd_mut(group, ifd_number).set_tag(tag);
     }
-    metadata
-        .write_to_file(image)
-        .map_err(|error| format!("failed to write stripped EXIF metadata: {error}"))
+    metadata.write_to_file(image).or_else(|error| {
+        // Some valid TIFFs lack resolution tags required by little_exif.
+        tiff_preserve_strip_full_metadata(image).map_err(|fallback| {
+            format!("failed to write stripped EXIF metadata: {error}; preserving TIFF strip fallback failed: {fallback}")
+        })
+    })
 }
 
 #[derive(Debug, Clone)]
@@ -6235,7 +6209,7 @@ fn resolve_write_targets(
                 || file_extension(path)
                     .is_some_and(|extension| allowed_extensions.contains(&extension)))
     });
-    targets.sort_by_key(|path| path_to_pattern(path));
+    targets.sort_by_cached_key(|path| path_to_pattern(path));
     targets.dedup();
     Ok(targets)
 }
@@ -6386,9 +6360,17 @@ struct WritePlan {
 }
 
 impl WritePlan {
+    fn matches(&self, image: &Path) -> bool {
+        !self.global.is_empty()
+            || self
+                .frames
+                .get(image)
+                .is_some_and(|frame| !frame.tags.is_empty())
+    }
+
     fn frame_for_image(&self, image: &Path) -> Option<WriteFramePlan> {
         let frame = self.frames.get(image);
-        if self.global.is_empty() && frame.is_none_or(|frame| frame.tags.is_empty()) {
+        if !self.matches(image) {
             return None;
         }
 
@@ -6589,7 +6571,9 @@ struct WriteOutput {
     dry_run: bool,
     target_count: usize,
     file_warnings: Vec<String>,
+    #[cfg(test)]
     files: Vec<WriteFileOutput>,
+    #[cfg(test)]
     skipped_files: Vec<PathBuf>,
 }
 
@@ -6675,6 +6659,13 @@ struct TerminalSpinner {
 impl TerminalSpinner {
     fn start(preset: SpinnerPreset, label: String) -> Self {
         let stop = Arc::new(AtomicBool::new(false));
+        if !io::stdout().is_terminal() {
+            return Self {
+                stop,
+                handle: None,
+                clear_width: 0,
+            };
+        }
         let thread_stop = Arc::clone(&stop);
         let clear_width = label.len() + 16;
         print!("\r{} {}", preset.frame(), label);
@@ -6683,7 +6674,7 @@ impl TerminalSpinner {
             while !thread_stop.load(Ordering::Relaxed) {
                 print!("\r{} {}", preset.frame(), label);
                 flush_stdout();
-                thread::sleep(Duration::from_millis(80));
+                thread::park_timeout(Duration::from_millis(80));
             }
         });
 
@@ -6694,12 +6685,8 @@ impl TerminalSpinner {
         }
     }
 
-    fn finish(mut self) {
-        self.stop.store(true, Ordering::Relaxed);
-        if let Some(handle) = self.handle.take() {
-            let _ = handle.join();
-            clear_spinner_line(self.clear_width);
-        }
+    fn finish(self) {
+        drop(self);
     }
 }
 
@@ -6707,6 +6694,7 @@ impl Drop for TerminalSpinner {
     fn drop(&mut self) {
         self.stop.store(true, Ordering::Relaxed);
         if let Some(handle) = self.handle.take() {
+            handle.thread().unpark();
             let _ = handle.join();
             clear_spinner_line(self.clear_width);
         }
@@ -6740,20 +6728,40 @@ fn apply_tags_to_image_with_datetime_offset(
     strip_mode: Option<&StripMode>,
     datetime_offset_index: Option<usize>,
 ) -> WriteFileResult {
+    apply_write(
+        image,
+        tags,
+        dry_run,
+        args,
+        strip_mode,
+        datetime_offset_index,
+        &Mutex::default(),
+    )
+}
+
+fn apply_write(
+    image: &Path,
+    tags: &[WriteTag],
+    dry_run: bool,
+    args: &WriteArgs,
+    strip_mode: Option<&StripMode>,
+    datetime_offset_index: Option<usize>,
+    locations: &Mutex<LocationCache>,
+) -> WriteFileResult {
     let mut result = WriteFileResult::default();
     let mut writable_tags = Vec::new();
     let mut custom_tags = Vec::new();
-    let mut tags = tags.to_vec();
+    let mut tags = std::borrow::Cow::Borrowed(tags);
     let datetime_offset_file_timestamp = datetime_offset_index
-        .and_then(|index| apply_datetime_offset_to_tags(&mut tags, index, &mut result));
+        .and_then(|index| apply_datetime_offset_to_tags(tags.to_mut(), index, &mut result));
 
-    for tag in &tags {
+    for tag in tags.iter() {
         if is_blank_yaml_value(&tag.value) {
             continue;
         }
 
         if tag.name == "$Location" {
-            match expand_location_tag(&tag.value) {
+            match expand_location_tag(&tag.value, locations) {
                 Ok(expanded) => writable_tags.extend(expanded),
                 Err(WriteTagError::Ignored) => {}
                 Err(WriteTagError::Warning(message)) => result.warnings.push(message),
@@ -6798,23 +6806,48 @@ fn apply_tags_to_image_with_datetime_offset(
         result.warnings.extend(strip_result.warnings);
         result.errors.extend(strip_result.errors);
         if result.errors.len() > error_count_before_strip {
+            if let Some(snapshot) = &safety_snapshot
+                && let Err(error) = snapshot.restore(image, "strip failed")
+            {
+                result.errors.push(error);
+            }
             return result;
         }
     }
 
-    let is_tiff = is_tiff_image(image);
-    let mut writable_metadata_read_error = None;
-    let mut metadata = match WritableMetadata::new_from_path(image) {
-        Ok(metadata) => Some(metadata),
-        Err(error) if is_tiff => {
-            writable_metadata_read_error = Some(error.to_string());
-            None
+    // An unmodified snapshot is also the writer's input. After stripping we
+    // must reload the file, otherwise removed tags would be reintroduced.
+    let buffered = match (&safety_snapshot, strip_mode) {
+        (Some(WriteSafetySnapshot::Full { file_bytes, .. }), None) => {
+            buffered_format(file_bytes).map(|format| (file_bytes, format))
         }
-        Err(_) => Some(WritableMetadata::new()),
+        _ => None,
+    };
+    let is_tiff = buffered.is_none() && is_tiff_image(image);
+    let mut writable_metadata_read_error = None;
+    let append = matches!(
+        safety_snapshot,
+        Some(WriteSafetySnapshot::TiffAppend { .. })
+    );
+    let mut metadata = if append {
+        None
+    } else {
+        let existing = match buffered {
+            Some((bytes, format)) => WritableMetadata::new_from_vec(bytes, format),
+            None => WritableMetadata::new_from_path(image),
+        };
+        match existing {
+            Ok(metadata) => Some(metadata),
+            Err(error) if is_tiff => {
+                writable_metadata_read_error = Some(error.to_string());
+                None
+            }
+            Err(_) => Some(WritableMetadata::new()),
+        }
     };
     let fallback_read_metadata =
         if metadata.is_none() && (args.no_overwrite || !custom_tags.is_empty()) {
-            match read_metadata(image) {
+            match read_exif(image, &mut Vec::new(), append) {
                 Ok(metadata) => Some(metadata),
                 Err(error) => {
                     result.errors.push(format!(
@@ -6834,7 +6867,6 @@ fn apply_tags_to_image_with_datetime_offset(
     } else {
         fallback_read_metadata.as_ref().is_some_and(|metadata| {
             metadata
-                .exif
                 .fields()
                 .filter(|field| field.tag == Tag::UserComment)
                 .any(|field| !is_exifmeta_custom_payload_field(field))
@@ -6894,10 +6926,15 @@ fn apply_tags_to_image_with_datetime_offset(
             metadata,
             writable_metadata_read_error.as_deref(),
             &pending_write_tags,
+            buffered,
         ) {
-            result
-                .errors
-                .push(format!("failed to write EXIF metadata: {error}"));
+            let message = format!("failed to write EXIF metadata: {error}");
+            let error = if let Some(snapshot) = &safety_snapshot {
+                snapshot.restore(image, &message).err().unwrap_or(message)
+            } else {
+                message
+            };
+            result.errors.push(error);
         } else if let Some(snapshot) = safety_snapshot {
             if let Err(error) = snapshot.verify_or_restore(image, &allowed_write_keys) {
                 result.errors.push(error);
@@ -7054,15 +7091,78 @@ fn apply_datetime_offset_file_timestamp(
     }
 }
 
+fn buffered_format(bytes: &[u8]) -> Option<FileExtension> {
+    match file_kind_from_signature(bytes)?.0 {
+        "JPEG" => Some(FileExtension::JPEG),
+        "JXL" => Some(FileExtension::JXL),
+        "PNG" => Some(FileExtension::PNG {
+            as_zTXt_chunk: false,
+        }),
+        "WEBP" => Some(FileExtension::WEBP),
+        "HEIC" | "HEIF" | "AVIF" => Some(FileExtension::HEIF),
+        _ => None,
+    }
+}
+
+// Reuse the safety snapshot when possible. JXL must be truncated when its
+// EXIF box shrinks, including on a selective strip before the final write.
+fn persist_metadata(
+    image: &Path,
+    metadata: &WritableMetadata,
+    buffered: Option<(&Vec<u8>, FileExtension)>,
+) -> Result<(), String> {
+    let reloaded;
+    let (bytes, format) = if let Some(input) = buffered {
+        input
+    } else {
+        let kind = detect_file_kind(image);
+        let format = match kind.file_type {
+            "WEBP" => FileExtension::WEBP,
+            "JXL" => FileExtension::JXL,
+            "PNG" => FileExtension::PNG {
+                as_zTXt_chunk: false,
+            },
+            _ => return metadata.write_to_file(image).map_err(|e| e.to_string()),
+        };
+        reloaded = fs::read(image).map_err(|e| e.to_string())?;
+        (&reloaded, format)
+    };
+    if format == FileExtension::WEBP {
+        return fs::write(image, webp::update(bytes, metadata)?).map_err(|e| e.to_string());
+    }
+    let mut updated = bytes.clone();
+    if matches!(format, FileExtension::PNG { .. }) {
+        // Store a standard eXIf chunk directly after the fixed-size IHDR.
+        if updated.get(8..16) != Some(b"\0\0\0\rIHDR") || updated.len() < 33 {
+            return Err("invalid PNG header".into());
+        }
+        WritableMetadata::clear_metadata(&mut updated, format).map_err(|e| e.to_string())?;
+        let raw = metadata.encode().map_err(|e| e.to_string())?;
+        let size = u32::try_from(raw.len()).map_err(|_| "PNG EXIF too large")?;
+        let mut chunk = Vec::with_capacity(raw.len() + 12);
+        chunk.extend_from_slice(&size.to_be_bytes());
+        chunk.extend_from_slice(b"eXIf");
+        chunk.extend_from_slice(&raw);
+        chunk.extend_from_slice(&crc32fast::hash(&chunk[4..]).to_be_bytes());
+        updated.splice(33..33, chunk);
+    } else {
+        metadata
+            .write_to_vec(&mut updated, format)
+            .map_err(|e| e.to_string())?;
+    }
+    fs::write(image, updated).map_err(|e| e.to_string())
+}
+
 fn write_exif_metadata_to_image(
     image: &Path,
     metadata: Option<WritableMetadata>,
     writable_metadata_read_error: Option<&str>,
     tags: &[WritableExifTag],
+    buffered: Option<(&Vec<u8>, FileExtension)>,
 ) -> Result<(), String> {
-    let is_tiff = is_tiff_image(image);
+    let is_tiff = buffered.is_none() && is_tiff_image(image);
     if let Some(metadata) = metadata {
-        return match metadata.write_to_file(image) {
+        return match persist_metadata(image, &metadata, buffered) {
             Ok(()) => Ok(()),
             Err(error) if is_tiff => {
                 let primary_error = error.to_string();
@@ -7091,10 +7191,9 @@ fn write_exif_metadata_to_image(
         .unwrap_or_else(|| "failed to read writable EXIF metadata".to_string()))
 }
 
-fn readable_metadata_has_writable_tag(metadata: &ReadMetadata, tag: &WritableExifTag) -> bool {
+fn readable_metadata_has_writable_tag(metadata: &Exif, tag: &WritableExifTag) -> bool {
     let key = ExifTagKey::from_writable_tag(tag);
     metadata
-        .exif
         .fields()
         .any(|field| ExifTagKey::from_field(field) == key)
 }
@@ -7121,9 +7220,33 @@ fn tiff_preserve_strip_full_metadata(image: &Path) -> Result<(), String> {
     file.write(image)
 }
 
-#[derive(Debug, Clone)]
+// Directory tables and external tag values can be far apart. Never read the
+// intervening strips, tiles or pyramid levels just to inspect their offsets.
+#[derive(Debug)]
+struct TiffSource {
+    file: File,
+    len: u64,
+}
+
+impl TiffSource {
+    fn range(&self, offset: u64, size: usize) -> Result<Vec<u8>, String> {
+        if offset > self.len || size as u64 > self.len - offset {
+            return Err("TIFF range extends past end of file".into());
+        }
+        let mut file = &self.file;
+        file.seek(SeekFrom::Start(offset))
+            .map_err(|e| e.to_string())?;
+        let mut bytes = Vec::new();
+        bytes.try_reserve_exact(size).map_err(|e| e.to_string())?;
+        bytes.resize(size, 0);
+        file.read_exact(&mut bytes).map_err(|e| e.to_string())?;
+        Ok(bytes)
+    }
+}
+
+#[derive(Debug)]
 struct PreserveTiffFile {
-    bytes: Vec<u8>,
+    source: TiffSource,
     endian: PreserveTiffEndian,
     layout: PreserveTiffLayout,
     ifds: Vec<PreserveTiffGenericIfd>,
@@ -7131,8 +7254,11 @@ struct PreserveTiffFile {
 
 impl PreserveTiffFile {
     fn read(path: &Path) -> Result<Self, String> {
-        let bytes = fs::read(path)
+        let file = File::open(path)
             .map_err(|error| format!("failed to read {}: {error}", path.display()))?;
+        let len = file.metadata().map_err(|e| e.to_string())?.len();
+        let source = TiffSource { file, len };
+        let bytes = source.range(0, len.min(16) as usize)?;
         let endian = PreserveTiffEndian::from_header(&bytes)?;
         let magic = endian.read_u16_at(&bytes, 2)?;
         let layout = PreserveTiffLayout::from_magic(&bytes, endian, magic)?;
@@ -7145,17 +7271,17 @@ impl PreserveTiffFile {
                 return Err(format!("TIFF IFD chain loops at offset {next_ifd_offset}"));
             }
 
-            let ifd = PreserveTiffIfd::read(&bytes, endian, layout, next_ifd_offset)?;
+            let ifd = PreserveTiffIfd::read(&source, endian, layout, next_ifd_offset)?;
             next_ifd_offset = ifd.next_ifd_offset;
             let exif = PreserveTiffIfd::read_child(
-                &bytes,
+                &source,
                 endian,
                 layout,
                 &ifd,
                 TIFF_EXIF_IFD_POINTER_TAG,
             )?;
             let gps = PreserveTiffIfd::read_child(
-                &bytes,
+                &source,
                 endian,
                 layout,
                 &ifd,
@@ -7163,7 +7289,7 @@ impl PreserveTiffFile {
             )?;
             let interop = match exif.as_ref() {
                 Some(exif) => PreserveTiffIfd::read_child(
-                    &bytes,
+                    &source,
                     endian,
                     layout,
                     exif,
@@ -7184,7 +7310,7 @@ impl PreserveTiffFile {
         }
 
         Ok(Self {
-            bytes,
+            source,
             endian,
             layout,
             ifds,
@@ -7557,7 +7683,7 @@ impl PreserveTiffFile {
             return Ok(None);
         }
 
-        let value = self.raw_entry_value_bytes(entry)?;
+        let value = self.source.value_bytes(entry, self.endian)?;
         let converted = match entry.type_id {
             1 | 2 | 3 | 4 | 5 | 6 | 7 | 8 | 9 | 10 | 11 | 12 => PreserveTiffValueEntry {
                 tag_id: entry.tag_id,
@@ -7659,8 +7785,14 @@ impl PreserveTiffFile {
             }
         }
     }
+}
 
-    fn raw_entry_value_bytes(&self, entry: &PreserveTiffRawEntry) -> Result<Vec<u8>, String> {
+impl TiffSource {
+    fn value_bytes(
+        &self,
+        entry: &PreserveTiffRawEntry,
+        endian: PreserveTiffEndian,
+    ) -> Result<Vec<u8>, String> {
         let component_size = tiff_type_size(entry.type_id)
             .ok_or_else(|| format!("unsupported TIFF field type {}", entry.type_id))?;
         let byte_count_u64 = entry
@@ -7680,25 +7812,9 @@ impl PreserveTiffFile {
 
         let offset = entry
             .source_layout
-            .read_offset_from_slot(self.endian, &entry.value_or_offset)?;
-        let start = usize::try_from(offset).map_err(|_| {
-            format!(
-                "TIFF tag 0x{:04X} value offset does not fit this platform",
-                entry.tag_id
-            )
-        })?;
-        let end = start
-            .checked_add(byte_count)
-            .ok_or_else(|| format!("TIFF tag 0x{:04X} value range overflow", entry.tag_id))?;
-        self.bytes
-            .get(start..end)
-            .map(|value| value.to_vec())
-            .ok_or_else(|| {
-                format!(
-                    "TIFF tag 0x{:04X} value extends past end of file",
-                    entry.tag_id
-                )
-            })
+            .read_offset_from_slot(endian, &entry.value_or_offset)?;
+        self.range(offset, byte_count)
+            .map_err(|e| format!("TIFF tag 0x{:04X}: {e}", entry.tag_id))
     }
 }
 
@@ -7736,37 +7852,26 @@ impl PreserveTiffIfd {
     }
 
     fn read(
-        bytes: &[u8],
+        source: &TiffSource,
         endian: PreserveTiffEndian,
         layout: PreserveTiffLayout,
         offset: u64,
     ) -> Result<Self, String> {
-        let offset = usize::try_from(offset).map_err(|_| "invalid TIFF IFD offset".to_string())?;
         if offset == 0 {
             return Err("TIFF IFD offset is zero".to_string());
         }
-        let count = usize::try_from(layout.read_entry_count_at(bytes, endian, offset)?)
+        let count_bytes = source.range(offset, layout.entry_count_size())?;
+        let count = usize::try_from(layout.read_entry_count_at(&count_bytes, endian, 0)?)
             .map_err(|_| "TIFF IFD has too many entries".to_string())?;
-        let entries_start = offset
-            .checked_add(layout.entry_count_size())
-            .ok_or_else(|| "TIFF IFD offset overflow".to_string())?;
-        let entries_len = count
+        let size = count
             .checked_mul(layout.entry_size())
+            .and_then(|size| size.checked_add(layout.offset_size()))
             .ok_or_else(|| "TIFF IFD entry count overflow".to_string())?;
-        let entries_end = entries_start
-            .checked_add(entries_len)
-            .ok_or_else(|| "TIFF IFD entry table overflow".to_string())?;
-        let next_offset_position = entries_end;
-        if next_offset_position
-            .checked_add(layout.offset_size())
-            .is_none_or(|end| end > bytes.len())
-        {
-            return Err("TIFF IFD extends past end of file".to_string());
-        }
-
+        let bytes = &source.range(offset + count_bytes.len() as u64, size)?;
+        let next_offset_position = size - layout.offset_size();
         let mut entries = Vec::with_capacity(count);
         for index in 0..count {
-            let entry_offset = entries_start + index * layout.entry_size();
+            let entry_offset = index * layout.entry_size();
             let value_offset = entry_offset + 4 + layout.component_count_size();
             let value_end = value_offset + layout.value_slot_size();
             entries.push(PreserveTiffWriteEntry::Raw(PreserveTiffRawEntry {
@@ -7788,7 +7893,7 @@ impl PreserveTiffIfd {
     }
 
     fn read_child(
-        bytes: &[u8],
+        source: &TiffSource,
         endian: PreserveTiffEndian,
         layout: PreserveTiffLayout,
         parent: &Self,
@@ -7800,16 +7905,30 @@ impl PreserveTiffIfd {
         if offset == 0 {
             return Ok(None);
         }
-        match Self::read(bytes, endian, layout, offset) {
+        match Self::read(source, endian, layout, offset) {
             Ok(ifd) => Ok(Some(ifd)),
             Err(primary_error) => {
                 let alternate_layout = layout.alternate();
                 if alternate_layout == layout {
                     return Err(primary_error);
                 }
-                Self::read(bytes, endian, alternate_layout, offset)
-                    .map(Some)
-                    .map_err(|_| primary_error)
+                let mut child = Self::read(source, endian, alternate_layout, offset)
+                    .map_err(|_| primary_error)?;
+                // A classic child IFD in a BigTIFF may use a four-byte pointer
+                // for a value that fits inline in the new eight-byte slot.
+                for entry in &mut child.entries {
+                    let PreserveTiffWriteEntry::Raw(raw) = entry else {
+                        continue;
+                    };
+                    let value = source.value_bytes(raw, endian)?;
+                    *entry = PreserveTiffWriteEntry::Value(PreserveTiffValueEntry {
+                        tag_id: raw.tag_id,
+                        type_id: raw.type_id,
+                        count: raw.count,
+                        value,
+                    });
+                }
+                Ok(Some(child))
             }
         }
     }
@@ -7821,8 +7940,17 @@ impl PreserveTiffIfd {
         layout: PreserveTiffLayout,
     ) -> Option<u64> {
         self.entries.iter().find_map(|entry| {
-            let PreserveTiffWriteEntry::Raw(entry) = entry else {
-                return None;
+            let entry = match entry {
+                PreserveTiffWriteEntry::Raw(entry) => entry,
+                PreserveTiffWriteEntry::Value(entry)
+                    if entry.tag_id == pointer_tag && entry.count == 1 =>
+                {
+                    return match entry.type_id {
+                        16 | 18 => endian.read_u64_from_slice(&entry.value).ok(),
+                        _ => endian.read_u32_from_slice(&entry.value).map(u64::from).ok(),
+                    };
+                }
+                _ => return None,
             };
             if entry.tag_id == pointer_tag && entry.count == 1 {
                 match entry.type_id {
@@ -8360,6 +8488,9 @@ fn append_encoded_ifd_with_base(
     let encoded = ifd.encode(endian, layout, aligned_offset, next_ifd_offset)?;
     output.extend_from_slice(&encoded);
     *cursor = checked_add_offset(aligned_offset, encoded.len())?;
+    if !layout.is_bigtiff() && *cursor > u64::from(u32::MAX) {
+        return Err("appended metadata would exceed the classic TIFF offset limit".into());
+    }
     Ok(aligned_offset)
 }
 
@@ -8389,11 +8520,16 @@ enum WriteSafetySnapshot {
 
 impl WriteSafetySnapshot {
     fn from_image(image: &Path, strip_mode: Option<&StripMode>) -> Result<Self, String> {
-        let metadata = read_metadata(image)
-            .map_err(|error| format!("failed to read EXIF metadata before write: {error}"))?;
         let is_tiff = is_tiff_image(image);
-        let fields = metadata
-            .exif
+        // Only the preserving writer may use header + length rollback.
+        // Classic TIFF stripping can rewrite the file, so retain a full copy there.
+        let append = is_tiff
+            && (is_bigtiff_image(image)
+                || (strip_mode.is_none()
+                    && fs::metadata(image).is_ok_and(|m| m.len() >= 8 * 1024 * 1024)));
+        let exif = read_exif(image, &mut Vec::new(), append)
+            .map_err(|error| format!("failed to read EXIF metadata before write: {error}"))?;
+        let fields = exif
             .fields()
             .map(|field| ExifFieldSnapshot {
                 identity: ExifFieldIdentity::from_field(field),
@@ -8403,7 +8539,7 @@ impl WriteSafetySnapshot {
             })
             .collect();
 
-        if is_bigtiff_image(image) {
+        if append {
             return Ok(Self::TiffAppend {
                 tiff: TiffAppendSafetySnapshot::from_image(image)?,
                 fields,
@@ -8424,27 +8560,32 @@ impl WriteSafetySnapshot {
         image: &Path,
         allowed_write_keys: &HashSet<ExifTagKey>,
     ) -> Result<(), String> {
-        match self.verify(image, allowed_write_keys) {
-            Ok(()) => Ok(()),
-            Err(error) => {
-                let restore_result = match self {
-                    Self::Full { file_bytes, .. } => {
-                        fs::write(image, file_bytes).map_err(|restore_error| {
-                            format!("{error}; failed to restore original file: {restore_error}")
-                        })
-                    }
-                    Self::TiffAppend { tiff, .. } => tiff.restore(image, &error),
-                };
-                restore_result.and(Err(error))
+        if let Err(error) = self.verify(image, allowed_write_keys) {
+            self.restore(image, &error)?;
+            return Err(error);
+        }
+        Ok(())
+    }
+
+    fn restore(&self, image: &Path, error: &str) -> Result<(), String> {
+        match self {
+            Self::Full { file_bytes, .. } => {
+                fs::write(image, file_bytes).map_err(|restore_error| {
+                    format!("{error}; failed to restore original file: {restore_error}")
+                })
             }
+            Self::TiffAppend { tiff, .. } => tiff.restore(image, error),
         }
     }
 
     fn verify(&self, image: &Path, allowed_write_keys: &HashSet<ExifTagKey>) -> Result<(), String> {
-        let metadata = read_metadata(image)
-            .map_err(|error| format!("failed to verify EXIF metadata after write: {error}"))?;
-        let after_fields = metadata
-            .exif
+        let exif = read_exif(
+            image,
+            &mut Vec::new(),
+            matches!(self, Self::TiffAppend { .. }),
+        )
+        .map_err(|error| format!("failed to verify EXIF metadata after write: {error}"))?;
+        let after_fields = exif
             .fields()
             .map(ExifFieldIdentity::from_field)
             .collect::<HashSet<_>>();
@@ -8802,15 +8943,40 @@ fn is_blank_yaml_value(value: &YamlValue) -> bool {
         || matches!(value, YamlValue::String(value) if value.trim().is_empty())
 }
 
-fn expand_location_tag(value: &YamlValue) -> Result<Vec<WritableExifTag>, WriteTagError> {
+// A command may name the same city in many frames. Share the validation
+// lookup with the writers and never deserialize the database for other tags.
+#[derive(Default)]
+struct LocationCache {
+    db: Option<Connection>,
+    hits: BTreeMap<String, Option<GeoLocation>>,
+}
+
+impl LocationCache {
+    fn lookup(&mut self, name: &str) -> Result<Option<&GeoLocation>, String> {
+        if !self.hits.contains_key(name) {
+            if self.db.is_none() {
+                self.db = Some(open_embedded_geonames_database()?);
+            }
+            let db = self.db.as_ref().expect("database initialized");
+            let first = locations_by_name(db, name)?.into_iter().next();
+            self.hits.insert(name.to_owned(), first);
+        }
+        Ok(self.hits[name].as_ref())
+    }
+}
+
+fn expand_location_tag(
+    value: &YamlValue,
+    locations: &Mutex<LocationCache>,
+) -> Result<Vec<WritableExifTag>, WriteTagError> {
     let Some(location_name) = location_name_from_yaml(value, &mut Vec::new()) else {
         return Err(WriteTagError::Ignored);
     };
-    let geonames = open_embedded_geonames_database()
-        .map_err(|error| WriteTagError::Warning(format!("$Location lookup failed: {error}")))?;
-    let locations = locations_by_name(&geonames, location_name)
-        .map_err(|error| WriteTagError::Warning(format!("$Location lookup failed: {error}")))?;
-    let Some(location) = locations.first() else {
+    let mut cache = locations.lock().expect("location cache poisoned");
+    let Some(location) = cache
+        .lookup(location_name)
+        .map_err(|error| WriteTagError::Warning(format!("$Location lookup failed: {error}")))?
+    else {
         return Err(WriteTagError::Warning(format!(
             "$Location: no match found in database [for <{location_name}>]"
         )));
@@ -11549,6 +11715,7 @@ mod tests {
             remove: Vec::new(),
             privacy: false,
             no_overwrite: false,
+            jobs: None,
             datetime_offset: false,
             extensions: Vec::new(),
             recursive: false,
@@ -12235,6 +12402,60 @@ mod tests {
     }
 
     #[test]
+    fn write_parallel_continues_after_errors_and_offsets_only_matched_files() {
+        let directory = temporary_test_directory("write-parallel-errors");
+        let metadata = directory.join(METADATA_FILE_NAME);
+        fs::write(&metadata, "frames:\n  a.jpg: {DateTimeOriginal: 2026-05-16}\n  c.jpg: {DateTimeOriginal: 2026-05-16}\n").unwrap();
+        fs::write(directory.join("a.jpg"), b"invalid").unwrap();
+        for name in ["b.jpg", "c.jpg"] {
+            fs::write(directory.join(name), [0xff, 0xd8, 0xff, 0xd9]).unwrap();
+        }
+        let args = WriteArgs {
+            metadata_or_targets: Some(metadata),
+            jobs: std::num::NonZeroUsize::new(3),
+            datetime_offset: true,
+            ..default_write_args()
+        };
+        assert!(write_command(false, args).is_err());
+        assert_eq!(fs::read(directory.join("a.jpg")).unwrap(), b"invalid");
+        assert_eq!(
+            fs::read(directory.join("b.jpg")).unwrap(),
+            [0xff, 0xd8, 0xff, 0xd9]
+        );
+        assert_eq!(
+            exif_ascii_field_value(&directory.join("c.jpg"), Tag::DateTimeOriginal).as_deref(),
+            Some("2026:05:16 00:00:01")
+        );
+        fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
+    fn write_aliases_apply_in_order() {
+        let directory = temporary_test_directory("write-hard-links");
+        let metadata = directory.join(METADATA_FILE_NAME);
+        fs::write(
+            &metadata,
+            "frames:\n  a.jpg: {Make: First}\n  b.jpg: {Make: Second}\n",
+        )
+        .unwrap();
+        let a = directory.join("a.jpg");
+        fs::write(&a, [0xff, 0xd8, 0xff, 0xd9]).unwrap();
+        fs::hard_link(&a, directory.join("b.jpg")).unwrap();
+        let args = WriteArgs {
+            metadata_or_targets: Some(metadata),
+            jobs: std::num::NonZeroUsize::new(2),
+            no_overwrite: true,
+            ..default_write_args()
+        };
+        write_command(false, args).unwrap();
+        assert_eq!(
+            exif_ascii_field_value(&a, Tag::Make).as_deref(),
+            Some("First")
+        );
+        fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
     fn write_command_datetime_offset_staggers_targets_by_resolved_order() {
         let directory = temporary_test_directory("write-datetime-offset-command");
         let metadata = directory.join(METADATA_FILE_NAME);
@@ -12772,6 +12993,204 @@ exif:
         );
 
         let _ = std::fs::remove_dir_all(directory);
+    }
+
+    #[test]
+    fn write_large_tiff_appends_and_restores_on_verification_error() {
+        let directory = temporary_test_directory("write-large-tiff");
+        let path = directory.join("large.tif");
+        write_synthetic_pyramid_tiff(&path);
+        File::options()
+            .write(true)
+            .open(&path)
+            .unwrap()
+            .set_len(8 << 20)
+            .unwrap();
+        let tag = WriteTag {
+            name: "Artist".into(),
+            value: YamlValue::String("Test Artist".into()),
+        };
+        let result = apply_tags_to_image(&path, &[tag], false, &default_write_args(), None);
+        assert_eq!(result.written, 1, "{:?}", result.errors);
+        assert_eq!(
+            exif_ascii_field_value(&path, Tag::Artist).as_deref(),
+            Some("Test Artist")
+        );
+        let bytes = fs::read(&path).unwrap();
+        assert!(bytes.len() > 8 << 20);
+        let snapshot = WriteSafetySnapshot::from_image(&path, None).unwrap();
+        assert!(matches!(&snapshot, WriteSafetySnapshot::TiffAppend { .. }));
+        tiff_preserve_strip_full_metadata(&path).unwrap();
+        assert!(snapshot.verify_or_restore(&path, &HashSet::new()).is_err());
+        assert_eq!(fs::read(&path).unwrap(), bytes);
+        fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
+    fn write_bigtiff_keeps_classic_child_values() {
+        let directory = temporary_test_directory("write-classic-child");
+        let path = directory.join("mixed.tif");
+        write_synthetic_bigtiff_with_classic_exif_child(&path);
+        let tag = WriteTag {
+            name: "Model".into(),
+            value: YamlValue::String("Scan".into()),
+        };
+        let result = apply_tags_to_image(&path, &[tag], false, &default_write_args(), None);
+        assert_eq!(result.written, 1, "{:?}", result.errors);
+        assert_eq!(
+            exif_ascii_field_value(&path, Tag::DateTimeOriginal).as_deref(),
+            Some("2026:06:29 10:30:00")
+        );
+        fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
+    fn write_privacy_reads_legacy_png_and_writes_standard_exif() {
+        let directory = temporary_test_directory("write-legacy-png");
+        let path = directory.join("image.png");
+        fs::write(&path, include_bytes!("../assets/icon.png")).unwrap();
+        let mut legacy = WritableMetadata::new();
+        legacy.set_tag(WritableExifTag::Artist("Previous".to_string()));
+        legacy.write_to_file(&path).unwrap();
+        assert_eq!(
+            exif_ascii_field_value(&path, Tag::Artist).as_deref(),
+            Some("Previous")
+        );
+        let args = WriteArgs {
+            privacy: true,
+            ..default_write_args()
+        };
+        let tag = WriteTag {
+            name: "Model".into(),
+            value: YamlValue::String("New".into()),
+        };
+        let result = apply_tags_to_image(
+            &path,
+            &[tag],
+            false,
+            &args,
+            StripMode::from_write_args(&args).unwrap().as_ref(),
+        );
+        assert_eq!(result.written, 1, "{:?}", result.errors);
+        let exif = Reader::new()
+            .read_from_container(&mut BufReader::new(File::open(&path).unwrap()))
+            .unwrap();
+        assert!(exif.fields().any(|field| field.tag == Tag::Model));
+        assert!(!exif.fields().any(|field| field.tag == Tag::Artist));
+        fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
+    fn write_strip_tiff_without_resolution_keeps_image_data() {
+        let directory = temporary_test_directory("write-no-resolution");
+        let path = directory.join("scan.tif");
+        let offset = 8 + 2 + 10 * 12 + 4;
+        let mut bytes = b"MM\0*\0\0\0\x08\0\x0a".to_vec();
+        for entry in [
+            tiff_long_entry(0x100, 1),
+            tiff_long_entry(0x101, 1),
+            tiff_short_entry(0x102, 8),
+            tiff_short_entry(0x103, 1),
+            tiff_short_entry(0x106, 1),
+            tiff_ascii_entry(0x10f, b"Old\0"),
+            tiff_long_entry(0x111, offset),
+            tiff_short_entry(0x115, 1),
+            tiff_long_entry(0x116, 1),
+            tiff_long_entry(0x117, 1),
+        ] {
+            bytes.extend(entry);
+        }
+        bytes.extend([0, 0, 0, 0, 123]);
+        fs::write(&path, bytes).unwrap();
+        let tag = WriteTag {
+            name: "Artist".into(),
+            value: YamlValue::String("Test".into()),
+        };
+        let args = WriteArgs {
+            strip: true,
+            ..default_write_args()
+        };
+        let result = apply_tags_to_image(&path, &[tag], false, &args, Some(&StripMode::all()));
+        assert_eq!(result.written, 1, "{:?}", result.errors);
+        assert!(exif_ascii_field_value(&path, Tag::Make).is_none());
+        assert_eq!(
+            exif_ascii_field_value(&path, Tag::Artist).as_deref(),
+            Some("Test")
+        );
+        let pixels = tiff_ifd0_u32_entry_value(&path, 0x111);
+        assert_eq!(fs::read(&path).unwrap()[pixels as usize], 123);
+        fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
+    fn write_jxl_and_lossless_webp_preserves_codestreams() {
+        // Two opaque blue pixels, encoded with libjxl and libwebp.
+        let jxl = [
+            0xff, 0xa, 0x0, 0x70, 0xfc, 0x64, 0x2, 0x0, 0x13, 0x88, 0x2, 0x0, 0x5c, 0x0, 0xb5,
+            0x9f, 0xe0, 0x25, 0x8c, 0xcd, 0xf6, 0xc2, 0x20, 0x21, 0xe1, 0xa8, 0x41, 0x69, 0x36,
+            0xd1, 0x13, 0x84, 0x61, 0x9c, 0x2a, 0x49, 0x0,
+        ];
+        let webp = [
+            0x52, 0x49, 0x46, 0x46, 0x1c, 0x0, 0x0, 0x0, 0x57, 0x45, 0x42, 0x50, 0x56, 0x50, 0x38,
+            0x4c, 0xf, 0x0, 0x0, 0x0, 0x2f, 0x1, 0x0, 0x0, 0x0, 0x7, 0x10, 0xd1, 0xff, 0xfe, 0x7,
+            0x22, 0xa2, 0xff, 0x1, 0x0,
+        ];
+        let directory = temporary_test_directory("write-image-roundtrip");
+        for (name, original) in [("blue.jxl", jxl.as_slice()), ("blue.webp", webp.as_slice())] {
+            let path = directory.join(name);
+            fs::write(&path, original).unwrap();
+            for (key, value) in [("Artist", "First"), ("Model", "Second")] {
+                let tag = WriteTag {
+                    name: key.into(),
+                    value: YamlValue::String(value.into()),
+                };
+                let args = WriteArgs {
+                    strip: key == "Artist",
+                    ..default_write_args()
+                };
+                let result = apply_tags_to_image(
+                    &path,
+                    &[tag],
+                    false,
+                    &args,
+                    StripMode::from_write_args(&args).unwrap().as_ref(),
+                );
+                assert_eq!(result.written, 1, "{:?}", result.errors);
+            }
+            assert_eq!(
+                exif_ascii_field_value(&path, Tag::Artist).as_deref(),
+                Some("First")
+            );
+            assert_eq!(
+                exif_ascii_field_value(&path, Tag::Model).as_deref(),
+                Some("Second")
+            );
+            let args = WriteArgs {
+                remove: vec!["Artist".into()],
+                ..default_write_args()
+            };
+            let tag = WriteTag {
+                name: "Model".into(),
+                value: YamlValue::String("New".into()),
+            };
+            let result = apply_tags_to_image(
+                &path,
+                &[tag],
+                false,
+                &args,
+                StripMode::from_write_args(&args).unwrap().as_ref(),
+            );
+            assert_eq!(result.written, 1, "{:?}", result.errors);
+            assert!(exif_ascii_field_value(&path, Tag::Artist).is_none());
+            let bytes = fs::read(&path).unwrap();
+            if name.ends_with("webp") {
+                assert_eq!(&bytes[24..30], &[1, 0, 0, 0, 0, 0]);
+                assert_eq!(&bytes[30..30 + original.len() - 12], &original[12..]);
+            } else {
+                assert!(bytes.ends_with(original));
+            }
+        }
+        fs::remove_dir_all(directory).unwrap();
     }
 
     #[test]
@@ -13685,6 +14104,7 @@ frames:
             remove: Vec::new(),
             privacy: false,
             no_overwrite: false,
+            jobs: None,
             datetime_offset: false,
             extensions: Vec::new(),
             recursive: false,
@@ -15756,6 +16176,7 @@ frames:
             remove: Vec::new(),
             privacy: false,
             no_overwrite: false,
+            jobs: None,
             datetime_offset: false,
             extensions: Vec::new(),
             recursive: false,
@@ -15773,6 +16194,7 @@ frames:
             remove: Vec::new(),
             privacy: false,
             no_overwrite: false,
+            jobs: None,
             datetime_offset: false,
             extensions: Vec::new(),
             recursive: false,
