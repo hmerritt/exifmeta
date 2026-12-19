@@ -152,13 +152,13 @@ pub fn write(cli: Cli) -> Result<(), CliError> {
     if !matches!(
         &cli.command,
         Command::Strip(args) if args.json
-    ) && !matches!(&cli.command, Command::Interactive(_))
+    ) && !matches!(&cli.command, Command::Interactive(_) | Command::Write(_))
     {
         version::print_title();
     }
 
     match cli.command {
-        Command::Write(args) => write_command(cli.dry_run, args).map_err(Into::into),
+        Command::Write(args) => write_command(cli.dry_run, args),
         Command::New(args) => new_command(cli.dry_run, args),
         Command::Check(args) => check_command(args),
         Command::Read(args) => read_command(args).map_err(Into::into),
@@ -5066,7 +5066,7 @@ const STANDARD_EXIF_TAG_NAMES: &[&str] = &[
     "YResolution",
 ];
 
-fn write_command(dry_run: bool, args: WriteArgs) -> Result<(), String> {
+fn write_command(dry_run: bool, args: WriteArgs) -> Result<(), CliError> {
     let started = Instant::now();
     let request = WriteRequest::from_args(&args);
     let strip_mode = StripMode::from_write_args(&args)?;
@@ -5081,7 +5081,7 @@ fn write_command(dry_run: bool, args: WriteArgs) -> Result<(), String> {
     )?;
 
     if targets.is_empty() {
-        return Err("no target images matched".to_string());
+        return Err(CliError::Error("no target images matched".to_string()));
     }
 
     let contents = fs::read_to_string(&resolution.path)
@@ -5105,7 +5105,6 @@ fn write_command(dry_run: bool, args: WriteArgs) -> Result<(), String> {
     };
     summary.warnings += output.file_warnings.len();
     print!("{}", format_write_metadata_output(&output));
-    print!("{}", format_write_frames_heading());
     flush_stdout();
 
     let batch = write_batch::Batch {
@@ -5118,11 +5117,11 @@ fn write_command(dry_run: bool, args: WriteArgs) -> Result<(), String> {
     batch.run(targets, &mut summary);
 
     summary.elapsed_ms = started.elapsed().as_millis();
-    print!("{}", format_write_overview_output(&summary));
+    print!("{}", format_write_overview_output(&summary, dry_run));
     flush_stdout();
 
     if summary.errors > 0 {
-        Err("one or more target images failed".to_string())
+        Err(CliError::Failure)
     } else {
         Ok(())
     }
@@ -6496,6 +6495,16 @@ struct WriteFileResult {
     errors: Vec<String>,
 }
 
+impl WriteFileResult {
+    fn warning_count(&self) -> usize {
+        self.warnings.len() + self.skipped.len()
+    }
+
+    fn error_count(&self) -> usize {
+        self.invalid_tags.len() + self.errors.len()
+    }
+}
+
 #[derive(Debug, Clone, Default)]
 struct WriteSummary {
     written_tags: usize,
@@ -6514,8 +6523,8 @@ impl WriteSummary {
         self.stripped_files += usize::from(result.stripped);
         self.removed_tags += result.removed_tags;
         self.skipped_tags += result.skipped.len();
-        self.warnings += result.warnings.len() + result.skipped.len();
-        self.errors += result.invalid_tags.len() + result.errors.len();
+        self.warnings += result.warning_count();
+        self.errors += result.error_count();
     }
 }
 
@@ -6621,8 +6630,9 @@ impl TerminalSpinner {
             };
         }
         let thread_stop = Arc::clone(&stop);
-        let clear_width = label.len() + 16;
-        print!("\r{} {}", preset.frame(), label);
+        let frame = preset.frame();
+        let clear_width = Span::raw(frame).width() + 1 + Span::raw(&label).width();
+        print!("\r{frame} {label}");
         flush_stdout();
         let handle = thread::spawn(move || {
             while !thread_stop.load(Ordering::Relaxed) {
@@ -8552,125 +8562,114 @@ fn writable_tag_identity(tag: &WritableExifTag) -> (u16, String) {
 fn format_write_output(output: &WriteOutput, summary: &WriteSummary) -> String {
     let mut rendered = String::new();
     rendered.push_str(&format_write_metadata_output(output));
-    rendered.push_str(&format_write_frames_heading());
     for file in &output.files {
         rendered.push_str(&format_write_file_output(file));
     }
     for skipped in &output.skipped_files {
         rendered.push_str(&format_write_skipped_file_output(skipped));
     }
-    rendered.push_str(&format_write_overview_output(summary));
+    rendered.push_str(&format_write_overview_output(summary, output.dry_run));
 
     rendered
+}
+
+fn write_count(count: usize, noun: &str) -> String {
+    let plural = if count == 1 { "" } else { "s" };
+    format!("{count} {noun}{plural}")
+}
+
+fn write_status(errors: usize, warnings: usize) -> colored::ColoredString {
+    if errors > 0 {
+        "✗".red()
+    } else if warnings > 0 {
+        "!".yellow()
+    } else {
+        "✓".green()
+    }
+}
+
+fn append_write_message(rendered: &mut String, message: &str) {
+    for line in message.lines() {
+        rendered.push_str("  ");
+        rendered.push_str(line);
+        rendered.push('\n');
+    }
 }
 
 fn format_write_metadata_output(output: &WriteOutput) -> String {
-    let mut rendered = String::new();
-    let mut first_group = true;
-    append_write_metadata_group(&mut rendered, &mut first_group, output);
+    let mut rendered = format!(
+        "{} · {} · {}",
+        "write".bright_blue(),
+        output.metadata_path.display(),
+        write_count(output.target_count, "target"),
+    );
+    if output.dry_run {
+        rendered.push_str(&format!(" · {}", "dry-run".yellow()));
+    }
+    rendered.push('\n');
+    for warning in &output.file_warnings {
+        append_write_message(&mut rendered, &format_check_warning(warning));
+    }
+    rendered.push('\n');
     rendered
 }
 
-fn format_write_frames_heading() -> String {
-    let mut rendered = String::new();
-    let mut first_group = false;
-    append_spaced_check_heading(&mut rendered, &mut first_group, "frames");
-    rendered
+fn write_target_label(image: &Path, label: &str) -> String {
+    if is_current_directory_file(image) {
+        label.to_owned()
+    } else {
+        image.with_file_name(label).display().to_string()
+    }
 }
 
-#[cfg(test)]
 fn format_write_file_output(file: &WriteFileOutput) -> String {
-    let mut rendered = String::new();
-    append_write_file_header(&mut rendered, file);
-    append_write_file_result(&mut rendered, file);
-    rendered
-}
-
-fn format_write_file_header_output(file: &WriteFileOutput) -> String {
-    let mut rendered = String::new();
-    append_write_file_header(&mut rendered, file);
-    rendered
-}
-
-fn format_write_file_result_output(file: &WriteFileOutput) -> String {
-    let mut rendered = String::new();
-    append_write_file_result(&mut rendered, file);
+    let result = &file.result;
+    let status = write_status(result.error_count(), result.warning_count());
+    let label = write_target_label(&file.image, &file.label);
+    let mut rendered = format!("{status} {} · ", label.bright_cyan());
+    if result.strip_attempted {
+        let removed = write_count(result.removed_tags, "tag");
+        let action = if file.dry_run {
+            "would strip"
+        } else {
+            "stripped"
+        };
+        rendered.push_str(&format!("{action} {removed} · "));
+    }
+    if file.dry_run {
+        rendered.push_str("would write ");
+    } else if result.strip_attempted {
+        rendered.push_str("wrote ");
+    }
+    rendered.push_str(&format!(
+        "{} · {}\n",
+        write_count(result.written, "tag"),
+        format_write_duration(file.elapsed_ms)
+    ));
+    for skipped in &result.skipped {
+        append_write_message(
+            &mut rendered,
+            &format_check_warning(&format!("skipped {skipped}")),
+        );
+    }
+    for warning in &result.warnings {
+        append_write_message(&mut rendered, &format_check_warning(warning));
+    }
+    if !result.invalid_tags.is_empty() {
+        append_write_message(
+            &mut rendered,
+            &format_invalid_tag_values_error(&result.invalid_tags),
+        );
+    }
+    for error in &result.errors {
+        append_write_message(&mut rendered, &format_check_error(error));
+    }
     rendered
 }
 
 fn format_write_skipped_file_output(image: &Path) -> String {
-    let mut rendered = String::new();
-    append_write_skipped_file_group(&mut rendered, image);
-    rendered
-}
-
-fn format_write_overview_output(summary: &WriteSummary) -> String {
-    let mut rendered = String::new();
-    let mut first_group = false;
-    append_write_overview_group(&mut rendered, &mut first_group, summary);
-    rendered
-}
-
-fn append_write_metadata_group(
-    rendered: &mut String,
-    first_group: &mut bool,
-    output: &WriteOutput,
-) {
-    append_spaced_check_heading(rendered, first_group, "write");
-    append_check_file_row(rendered, "metadata file", output.metadata_path.display());
-    append_check_file_row(rendered, "targets", output.target_count);
-    if output.dry_run {
-        append_check_file_row(rendered, "mode", "dry-run".yellow());
-    }
-    for warning in &output.file_warnings {
-        rendered.push_str(&format!("{}\n", format_check_warning(warning)));
-    }
-}
-
-fn append_write_file_header(rendered: &mut String, file: &WriteFileOutput) {
-    append_write_frame_subtitle(rendered, &file.label);
-    append_write_file_path(rendered, &file.image);
-}
-
-fn append_write_file_result(rendered: &mut String, file: &WriteFileOutput) {
-    if file.result.strip_attempted {
-        let action = if file.dry_run {
-            "would strip EXIF"
-        } else {
-            "stripped EXIF"
-        };
-        rendered.push_str(&format!("{action}: {} tags\n", file.result.removed_tags));
-    }
-    let action = if file.dry_run { "would write" } else { "wrote" };
-    rendered.push_str(&format!("{action} {} tags\n", file.result.written));
-    rendered.push_str(&format!(
-        "took {}\n",
-        format_write_duration(file.elapsed_ms)
-    ));
-    for skipped in &file.result.skipped {
-        rendered.push_str(&format!(
-            "{}\n",
-            format_check_warning(&format!("skipped {skipped}"))
-        ));
-    }
-    for warning in &file.result.warnings {
-        rendered.push_str(&format!("{}\n", format_check_warning(warning)));
-    }
-    if !file.result.invalid_tags.is_empty() {
-        rendered.push_str(&format!(
-            "{}\n",
-            format_invalid_tag_values_error(&file.result.invalid_tags)
-        ));
-    }
-    for error in &file.result.errors {
-        rendered.push_str(&format!("{}\n", format_check_error(error)));
-    }
-}
-
-fn append_write_skipped_file_group(rendered: &mut String, image: &Path) {
-    append_write_frame_subtitle(rendered, &write_file_heading(image));
-    append_write_file_path(rendered, image);
-    rendered.push_str("skipped: no metadata\n");
+    let label = write_target_label(image, &write_file_heading(image));
+    format!("– {} · skipped, no metadata\n", label.bright_cyan())
 }
 
 fn append_write_frame_subtitle(rendered: &mut String, label: &str) {
@@ -8693,31 +8692,39 @@ fn is_current_directory_file(image: &Path) -> bool {
         .is_none_or(|parent| parent.as_os_str().is_empty() || parent == Path::new("."))
 }
 
-fn append_write_overview_group(
-    rendered: &mut String,
-    first_group: &mut bool,
-    summary: &WriteSummary,
-) {
-    append_spaced_check_heading(rendered, first_group, "overview");
-    append_write_overview_row(rendered, "errors", summary.errors);
-    append_write_overview_row(rendered, "warnings", summary.warnings);
-    append_write_overview_row(rendered, "written", summary.written_tags);
-    append_write_overview_row(rendered, "stripped", summary.stripped_files);
-    append_write_overview_row(rendered, "removed tags", summary.removed_tags);
-    append_write_overview_row(rendered, "skipped", summary.skipped_tags);
-    append_write_overview_row(rendered, "files skipped", summary.skipped_files);
-    append_write_overview_row(rendered, "took", format_write_duration(summary.elapsed_ms));
-    if summary.errors > 0 {
-        append_write_overview_row(rendered, "status", "fail".red());
-    } else if summary.warnings > 0 {
-        append_write_overview_row(
-            rendered,
-            "status",
-            format!("{} {}", "success".green(), "(with warnings)"),
-        );
+fn format_write_overview_output(summary: &WriteSummary, dry_run: bool) -> String {
+    let status = if summary.errors == 0 && summary.warnings == 0 {
+        format!("{} ·", "success".green())
     } else {
-        append_write_overview_row(rendered, "status", "success".green());
+        write_status(summary.errors, summary.warnings).to_string()
+    };
+    let action = |count, noun: &str, verb: &str, past: &str| {
+        let quantity = write_count(count, noun);
+        if dry_run {
+            format!("would {verb} {quantity}")
+        } else {
+            format!("{quantity} {past}")
+        }
+    };
+    let mut parts = vec![action(summary.written_tags, "tag", "write", "written")];
+    if summary.stripped_files > 0 {
+        parts.push(action(summary.stripped_files, "file", "strip", "stripped"));
     }
+    if summary.removed_tags > 0 {
+        parts.push(action(summary.removed_tags, "tag", "remove", "removed"));
+    }
+    for (count, noun, suffix) in [
+        (summary.skipped_tags, "tag", " skipped"),
+        (summary.skipped_files, "file", " skipped"),
+        (summary.warnings, "warning", ""),
+        (summary.errors, "error", ""),
+    ] {
+        if count > 0 {
+            parts.push(format!("{}{suffix}", write_count(count, noun)));
+        }
+    }
+    parts.push(format_write_duration(summary.elapsed_ms));
+    format!("\n{status} {}\n", parts.join(" · "))
 }
 
 fn append_write_overview_row(rendered: &mut String, label: &str, value: impl std::fmt::Display) {
@@ -13512,21 +13519,20 @@ frames:
     }
 
     #[test]
-    fn write_output_renders_file_groups_and_overview() {
+    fn write_output_renders_compact_report_with_inline_diagnostics() {
         colored::control::set_override(true);
-        let image = PathBuf::from("image.jpg");
         let output = WriteOutput {
             metadata_path: PathBuf::from("metadata.yml"),
-            dry_run: true,
-            target_count: 3,
+            dry_run: false,
+            target_count: 4,
             file_warnings: Vec::new(),
             files: vec![
                 WriteFileOutput {
-                    label: "frame 1 (image.jpg)".to_string(),
-                    image: image.clone(),
+                    label: "1.jpg ← frame 1".to_string(),
+                    image: PathBuf::from("1.jpg"),
                     result: WriteFileResult {
                         written: 2,
-                        warnings: vec!["skipping unsupported writer tag `FilmRoll`".to_string()],
+                        warnings: vec!["unsupported tag".to_string()],
                         ..WriteFileResult::default()
                     },
                     elapsed_ms: 42,
@@ -13542,83 +13548,69 @@ frames:
                     elapsed_ms: 1501,
                     dry_run: false,
                 },
+                WriteFileOutput {
+                    label: "3.jpg".to_string(),
+                    image: PathBuf::from("3.jpg"),
+                    result: WriteFileResult {
+                        warnings: vec!["unknown tag".to_string()],
+                        errors: vec!["permission denied".to_string()],
+                        ..WriteFileResult::default()
+                    },
+                    elapsed_ms: 12,
+                    dry_run: false,
+                },
             ],
             skipped_files: vec![PathBuf::from("missing.jpg")],
         };
         let mut summary = WriteSummary::default();
-        summary.add(&output.files[0].result);
-        summary.add(&output.files[1].result);
+        for file in &output.files {
+            summary.add(&file.result);
+        }
         summary.skipped_files = output.skipped_files.len();
-        summary.elapsed_ms = 42;
+        summary.elapsed_ms = 1600;
 
         let rendered = format_write_output(&output, &summary);
-        let plain = strip_ansi_codes(&rendered);
-
-        assert!(plain.starts_with("write "));
-        assert!(plain.contains("metadata file    metadata.yml\n"));
-        assert!(plain.contains("targets          3\n"));
-        assert!(plain.contains("mode             dry-run\n\nframes "));
-        assert!(!plain.contains("metadata file:"));
-        assert!(!plain.contains("targets:"));
-        assert!(!plain.contains("mode:"));
-        assert!(rendered.contains("mode             \u{1b}[33mdry-run\u{1b}[0m"));
-        assert!(plain.contains("frames "));
-        assert!(plain.contains("frame 1 (image.jpg)\nwrote 2 tags\ntook 42ms"));
-        assert!(rendered.contains("\u{1b}[94mframes"));
-        assert!(rendered.contains("\u{1b}[96mframe 1 (image.jpg)"));
-        assert!(rendered.contains("\u{1b}[96m2.jpg"));
-        assert!(!plain.contains("file: image.jpg"));
-        assert!(!plain.contains("\ntags:"));
-        assert!(!plain.contains("\nskipped: 0"));
-        assert!(plain.contains("warning: skipping unsupported writer tag `FilmRoll`"));
-        assert!(plain.contains(
-            "warning: skipping unsupported writer tag `FilmRoll`\n2.jpg\nwrote 1 tags\ntook 1.5s"
-        ));
-        assert!(plain.contains("missing.jpg\nskipped: no metadata"));
-        assert!(plain.contains("skipped: no metadata\n\noverview "));
-        assert!(rendered.contains("\u{1b}[94moverview"));
-        assert!(plain.contains("errors           0"));
-        assert!(plain.contains("warnings         1"));
-        assert!(plain.contains("written          3"));
-        assert!(plain.contains("stripped         0"));
-        assert!(plain.contains("removed tags     0"));
-        assert!(plain.contains("skipped          0"));
-        assert!(plain.contains("files skipped    1"));
-        assert!(plain.contains("took             42ms"));
-        assert!(plain.contains("status           success (with warnings)"));
-        assert!(!plain.contains("write:"));
-        assert!(rendered.contains("status           \u{1b}[32msuccess\u{1b}[0m (with warnings)"));
+        assert_eq!(
+            strip_ansi_codes(&rendered),
+            concat!(
+                "write · metadata.yml · 4 targets\n\n",
+                "! 1.jpg ← frame 1 · 2 tags · 42ms\n",
+                "  warning: unsupported tag\n",
+                "✓ 2.jpg · 1 tag · 1.5s\n",
+                "✗ 3.jpg · 0 tags · 12ms\n",
+                "  warning: unknown tag\n",
+                "  error: permission denied\n",
+                "– missing.jpg · skipped, no metadata\n\n",
+                "✗ 3 tags written · 1 file skipped · 2 warnings · 1 error · 1.6s\n",
+            )
+        );
+        assert!(rendered.contains("\x1b[94mwrite"));
+        assert!(rendered.contains("\x1b[96m1.jpg ← frame 1"));
+        assert!(rendered.contains("\x1b[33m!"));
+        assert!(rendered.contains("\x1b[32m✓"));
+        assert!(rendered.contains("\x1b[31m✗"));
     }
 
     #[test]
-    fn write_output_prints_path_for_non_current_directory_files() {
-        colored::control::set_override(true);
-        let output = WriteOutput {
-            metadata_path: PathBuf::from("metadata.yml"),
-            dry_run: true,
-            target_count: 1,
-            file_warnings: Vec::new(),
-            files: vec![WriteFileOutput {
-                label: "image.jpg".to_string(),
-                image: PathBuf::from("nested").join("image.jpg"),
-                result: WriteFileResult {
-                    written: 1,
-                    ..WriteFileResult::default()
-                },
-                elapsed_ms: 0,
-                dry_run: false,
-            }],
-            skipped_files: Vec::new(),
+    fn write_output_keeps_nested_paths_on_the_result_line() {
+        let image = PathBuf::from("nested").join("image.jpg");
+        let file = WriteFileOutput {
+            label: "image.jpg ← frame 1".to_string(),
+            image: image.clone(),
+            result: WriteFileResult {
+                written: 1,
+                ..WriteFileResult::default()
+            },
+            elapsed_ms: 0,
+            dry_run: false,
         };
-        let mut summary = WriteSummary::default();
-        summary.add(&output.files[0].result);
-
-        let rendered = format_write_output(&output, &summary);
-        let plain = strip_ansi_codes(&rendered);
-
-        assert!(rendered.contains("\u{1b}[96mimage.jpg"));
-        assert!(
-            plain.contains("file: nested\\image.jpg") || plain.contains("file: nested/image.jpg")
+        assert_eq!(
+            strip_ansi_codes(&format_write_file_output(&file)),
+            format!("✓ {} ← frame 1 · 1 tag · 0ms\n", image.display())
+        );
+        assert_eq!(
+            strip_ansi_codes(&format_write_skipped_file_output(&image)),
+            format!("– {} · skipped, no metadata\n", image.display())
         );
     }
 
@@ -13637,99 +13629,83 @@ frames:
             elapsed_ms: 12,
             dry_run: false,
         };
-
-        let rendered = strip_ansi_codes(&format_write_file_output(&file));
-
-        assert!(rendered.contains("image.jpg\nstripped EXIF: 3 tags\nwrote 2 tags\ntook 12ms"));
+        let mut summary = WriteSummary::default();
+        summary.add(&file.result);
+        assert_eq!(
+            strip_ansi_codes(&format_write_file_output(&file)),
+            "✓ image.jpg · stripped 3 tags · wrote 2 tags · 12ms\n"
+        );
+        assert_eq!(
+            strip_ansi_codes(&format_write_overview_output(&summary, false)),
+            "\nsuccess · 2 tags written · 1 file stripped · 3 tags removed · 0ms\n"
+        );
     }
 
     #[test]
-    fn write_file_output_renders_dry_run_strip_status() {
-        let file = WriteFileOutput {
-            label: "image.jpg".to_string(),
-            image: PathBuf::from("image.jpg"),
-            result: WriteFileResult {
-                written: 1,
-                strip_attempted: true,
-                stripped: true,
-                removed_tags: 1,
-                ..WriteFileResult::default()
-            },
-            elapsed_ms: 12,
+    fn write_output_marks_dry_run_and_indents_metadata_warnings() {
+        colored::control::set_override(true);
+        let output = WriteOutput {
+            metadata_path: PathBuf::from("metadata.yml"),
             dry_run: true,
+            target_count: 1,
+            file_warnings: vec!["ignored metadata.yaml".to_string()],
+            files: vec![WriteFileOutput {
+                label: "image.jpg".to_string(),
+                image: PathBuf::from("image.jpg"),
+                result: WriteFileResult {
+                    written: 1,
+                    strip_attempted: true,
+                    stripped: true,
+                    removed_tags: 1,
+                    ..WriteFileResult::default()
+                },
+                elapsed_ms: 12,
+                dry_run: true,
+            }],
+            skipped_files: Vec::new(),
         };
-
-        let rendered = strip_ansi_codes(&format_write_file_output(&file));
-
-        assert!(rendered.contains("image.jpg\nwould strip EXIF: 1 tags\nwould write 1 tags"));
+        let mut summary = WriteSummary {
+            warnings: output.file_warnings.len(),
+            elapsed_ms: 15,
+            ..WriteSummary::default()
+        };
+        summary.add(&output.files[0].result);
+        let rendered = format_write_output(&output, &summary);
+        assert!(rendered.contains("\x1b[33mdry-run"));
+        assert_eq!(
+            strip_ansi_codes(&rendered),
+            concat!(
+                "write · metadata.yml · 1 target · dry-run\n",
+                "  warning: ignored metadata.yaml\n\n",
+                "✓ image.jpg · would strip 1 tag · would write 1 tag · 12ms\n\n",
+                "! would write 1 tag · would strip 1 file · would remove 1 tag · 1 warning · 15ms\n",
+            )
+        );
     }
 
     #[test]
-    fn write_overview_status_omits_warning_suffix_without_warnings() {
+    fn write_overview_omits_unused_counters() {
         colored::control::set_override(true);
         let summary = WriteSummary {
             written_tags: 1,
             ..WriteSummary::default()
         };
-
-        let rendered = format_write_overview_output(&summary);
-        let plain = strip_ansi_codes(&rendered);
-
-        assert!(plain.contains("warnings         0"));
-        assert!(plain.contains("status           success\n"));
-        assert!(!plain.contains("(with warnings)"));
-        assert!(rendered.contains("status           \u{1b}[32msuccess"));
-    }
-
-    #[test]
-    fn write_overview_status_fail_takes_precedence_over_warning_suffix() {
-        colored::control::set_override(true);
-        let summary = WriteSummary {
-            warnings: 1,
-            errors: 1,
-            ..WriteSummary::default()
-        };
-
-        let rendered = format_write_overview_output(&summary);
-        let plain = strip_ansi_codes(&rendered);
-
-        assert!(plain.contains("status           fail\n"));
-        assert!(!plain.contains("(with warnings)"));
-        assert!(rendered.contains("status           \u{1b}[31mfail"));
-    }
-
-    #[test]
-    fn write_file_output_can_render_header_before_result() {
-        colored::control::set_override(true);
-        let file = WriteFileOutput {
-            label: "frame 1 (image.jpg)".to_string(),
-            image: PathBuf::from("image.jpg"),
-            result: WriteFileResult {
-                written: 2,
-                skipped: vec!["ISO already exists".to_string()],
-                ..WriteFileResult::default()
-            },
-            elapsed_ms: 1500,
-            dry_run: false,
-        };
-
-        let header = format_write_file_header_output(&file);
-        let result = format_write_file_result_output(&file);
-        let combined = format_write_file_output(&file);
-
-        assert_eq!(combined, format!("{header}{result}"));
-        assert_eq!(strip_ansi_codes(&header), "frame 1 (image.jpg)\n");
-        assert!(!strip_ansi_codes(&header).contains("tags:"));
+        let rendered = format_write_overview_output(&summary, false);
+        assert!(rendered.starts_with("\n\x1b[32msuccess\x1b[0m · "));
         assert_eq!(
-            strip_ansi_codes(&result),
-            "wrote 2 tags\ntook 1500ms\nwarning: skipped ISO already exists\n"
+            strip_ansi_codes(&rendered),
+            "\nsuccess · 1 tag written · 0ms\n"
+        );
+        assert_eq!(
+            strip_ansi_codes(&format_write_overview_output(&summary, true)),
+            "\nsuccess · would write 1 tag · 0ms\n"
         );
     }
 
     #[test]
-    fn write_file_output_always_prints_zero_written_completion_line() {
+    fn write_file_output_distinguishes_skipped_tags_from_skipped_files() {
         let file = WriteFileOutput {
-            label: "frame 1 (image.jpg)".to_string(),
+            label: "image.jpg".to_string(),
             image: PathBuf::from("image.jpg"),
             result: WriteFileResult {
                 skipped: vec!["ISO already exists".to_string()],
@@ -13738,10 +13714,18 @@ frames:
             elapsed_ms: 17,
             dry_run: false,
         };
-
+        let mut summary = WriteSummary {
+            skipped_files: 1,
+            ..WriteSummary::default()
+        };
+        summary.add(&file.result);
         assert_eq!(
-            strip_ansi_codes(&format_write_file_result_output(&file)),
-            "wrote 0 tags\ntook 17ms\nwarning: skipped ISO already exists\n"
+            strip_ansi_codes(&format_write_file_output(&file)),
+            "! image.jpg · 0 tags · 17ms\n  warning: skipped ISO already exists\n"
+        );
+        assert_eq!(
+            strip_ansi_codes(&format_write_overview_output(&summary, false)),
+            "\n! 0 tags written · 1 tag skipped · 1 file skipped · 1 warning · 0ms\n"
         );
     }
 
@@ -13749,7 +13733,7 @@ frames:
     fn write_file_output_groups_invalid_standard_tag_values_like_check() {
         colored::control::set_override(true);
         let file = WriteFileOutput {
-            label: "frame 1 (image.jpg)".to_string(),
+            label: "image.jpg".to_string(),
             image: PathBuf::from("image.jpg"),
             result: WriteFileResult {
                 invalid_tags: vec![
@@ -13765,27 +13749,12 @@ frames:
         };
 
         assert_eq!(
-            strip_ansi_codes(&format_write_file_result_output(&file)),
-            "wrote 0 tags\ntook 17ms\nerror: tags with invalid values (4):\n    FocalLength, MaxApertureValue, ISOSpeed, FileSource\n"
-        );
-    }
-
-    #[test]
-    fn write_file_output_labels_dry_run_completion_as_would_write() {
-        let file = WriteFileOutput {
-            label: "frame 1 (image.jpg)".to_string(),
-            image: PathBuf::from("image.jpg"),
-            result: WriteFileResult {
-                written: 2,
-                ..WriteFileResult::default()
-            },
-            elapsed_ms: 9,
-            dry_run: true,
-        };
-
-        assert_eq!(
-            strip_ansi_codes(&format_write_file_result_output(&file)),
-            "would write 2 tags\ntook 9ms\n"
+            strip_ansi_codes(&format_write_file_output(&file)),
+            concat!(
+                "✗ image.jpg · 0 tags · 17ms\n",
+                "  error: tags with invalid values (4):\n",
+                "      FocalLength, MaxApertureValue, ISOSpeed, FileSource\n",
+            )
         );
     }
 

@@ -67,7 +67,7 @@ impl Batch {
         if count == 1 {
             for (_, path, offset) in work {
                 let file = self.write(path, offset, true);
-                report(path, file, true, summary);
+                report(path, file, summary);
             }
             return;
         }
@@ -99,7 +99,7 @@ impl Batch {
                             queue.lock().expect("write queue poisoned").by_ref()
                         {
                             let file = self.write(path, offset, true);
-                            report(path, file, true, summary);
+                            report(path, file, summary);
                         }
                         return;
                     }
@@ -112,7 +112,7 @@ impl Batch {
             for (index, file) in receive {
                 ready.insert(index, file);
                 while let Some(file) = ready.remove(&next) {
-                    report(&targets[next], file, false, summary);
+                    report(&targets[next], file, summary);
                     next += 1;
                 }
             }
@@ -134,11 +134,17 @@ impl Batch {
             dry_run: self.dry_run,
         };
         let started = Instant::now();
-        let progress = sequential.then(|| {
-            print!("{}", format_write_file_header_output(&file));
-            flush_stdout();
-            TerminalSpinner::start(SpinnerPreset::random(), "writing metadata".to_string())
-        });
+        let progress = if sequential && io::stdout().is_terminal() {
+            let preset = SpinnerPreset::random();
+            let columns = crossterm::terminal::size().map_or(80, |(width, _)| usize::from(width));
+            // Leave space for the spinner, a separator and the last column to avoid wrapping.
+            let available = columns.saturating_sub(Span::raw(preset.frame()).width() + 2);
+            (available > 0).then(|| {
+                TerminalSpinner::start(preset, progress_label(&file.label, self.dry_run, available))
+            })
+        } else {
+            None
+        };
         file.result = apply_write(
             path,
             &frame.tags,
@@ -154,18 +160,37 @@ impl Batch {
     }
 }
 
-fn report(
-    path: &Path,
-    file: Option<WriteFileOutput>,
-    header_printed: bool,
-    summary: &mut WriteSummary,
-) {
+fn progress_label(label: &str, dry_run: bool, width: usize) -> String {
+    let suffix = if dry_run {
+        " · dry-run"
+    } else {
+        " · writing metadata"
+    };
+    let name = Span::raw(label);
+    if name.width() + Span::raw(suffix).width() <= width {
+        return format!("{label}{suffix}");
+    }
+    if name.width() <= width {
+        return label.to_owned();
+    }
+    let mut shortened = String::new();
+    let mut remaining = width.saturating_sub(1);
+    for grapheme in name.styled_graphemes(Style::default()) {
+        let cells = Span::raw(grapheme.symbol).width();
+        if cells > remaining {
+            break;
+        }
+        shortened.push_str(grapheme.symbol);
+        remaining -= cells;
+    }
+    shortened.push('…');
+    shortened
+}
+
+fn report(path: &Path, file: Option<WriteFileOutput>, summary: &mut WriteSummary) {
     if let Some(file) = file {
         summary.add(&file.result);
-        if !header_printed {
-            print!("{}", format_write_file_header_output(&file));
-        }
-        print!("{}", format_write_file_result_output(&file));
+        print!("{}", format_write_file_output(&file));
     } else {
         summary.skipped_files += 1;
         print!("{}", format_write_skipped_file_output(path));
@@ -176,6 +201,23 @@ fn report(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn progress_prioritizes_the_filename_and_fits_terminal_cells() {
+        let label = "10.tif ← frame 1";
+        assert_eq!(
+            progress_label(label, false, 50),
+            "10.tif ← frame 1 · writing metadata"
+        );
+        assert_eq!(
+            progress_label(label, true, 50),
+            "10.tif ← frame 1 · dry-run"
+        );
+        assert_eq!(progress_label(label, false, 16), label);
+        assert_eq!(progress_label(label, false, 7), "10.tif…");
+        assert_eq!(progress_label("景色.jpg", false, 4), "景…");
+        assert_eq!(progress_label("a\u{301}bc.jpg", false, 2), "a\u{301}…");
+    }
 
     #[test]
     fn jobs_limits_concurrency_even_when_memory_is_plentiful() {
