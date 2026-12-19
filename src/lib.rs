@@ -43,6 +43,7 @@ use std::os::windows::fs::FileTimesExt;
 
 pub mod cli;
 mod jxl;
+mod tiff_edit;
 pub mod version;
 mod webp;
 mod write_batch;
@@ -2366,7 +2367,7 @@ fn rendered_line_count(value: &str, width: u16) -> usize {
 
 fn read_metadata(image: &Path) -> Result<ReadMetadata, String> {
     let mut warnings = Vec::new();
-    let exif = read_exif(image, &mut warnings, false)?;
+    let exif = read_exif(image, &mut warnings)?;
     let file_info = ReadFileInfo::from_path(image, &exif)?;
     Ok(ReadMetadata {
         exif,
@@ -2376,7 +2377,7 @@ fn read_metadata(image: &Path) -> Result<ReadMetadata, String> {
 }
 
 // Write verification needs only the fields, not the formatted file-info rows.
-fn read_exif(image: &Path, warnings: &mut Vec<String>, compact_tiff: bool) -> Result<Exif, String> {
+fn read_exif(image: &Path, warnings: &mut Vec<String>) -> Result<Exif, String> {
     let file = File::open(image)
         .map_err(|error| format!("failed to open {}: {error}", image.display()))?;
     let mut input = BufReader::new(file);
@@ -2384,7 +2385,7 @@ fn read_exif(image: &Path, warnings: &mut Vec<String>, compact_tiff: bool) -> Re
     let png = header.starts_with(b"\x89PNG\r\n\x1a\n");
     let mut reader = Reader::new();
     reader.continue_on_error(true);
-    let result = if compact_tiff || header.starts_with(b"II+\0") || header.starts_with(b"MM\0+") {
+    let result = if header.starts_with(b"II+\0") || header.starts_with(b"MM\0+") {
         let tiff = PreserveTiffFile::read(image)?;
         reader.read_raw(tiff.to_classic_exif(warnings)?)
     } else if header.starts_with(&[0xff, 0x0a]) {
@@ -5537,7 +5538,9 @@ fn strip_metadata_from_image(
     mode: &StripMode,
 ) -> StripFileResult {
     let mut result = StripFileResult::default();
-    let is_tiff = is_tiff_image(image);
+    if is_tiff_image(image) {
+        return tiff_edit::strip(image, dry_run, verify, mode);
+    }
     let before = match read_metadata(image) {
         Ok(metadata) => Some(metadata),
         Err(error) if !mode.is_full_strip() || verify => {
@@ -5555,7 +5558,7 @@ fn strip_metadata_from_image(
             strip_removal_targets(
                 &metadata.exif,
                 mode,
-                is_tiff,
+                false,
                 &mut result.warnings,
                 &mut result.errors,
             )
@@ -5573,16 +5576,13 @@ fn strip_metadata_from_image(
     }
 
     if mode.is_full_strip() {
-        let strip_result = if is_tiff {
-            strip_tiff_full_metadata(image)
-        } else if before
+        let strip_result = if before
             .as_ref()
             .is_some_and(|m| m.exif.fields().next().is_none() && m.warnings.is_empty())
             && matches!(
                 detect_file_kind(image).file_type,
                 "JXL" | "AVIF" | "HEIC" | "HEIF"
-            )
-        {
+            ) {
             // No EXIF item is a valid starting point for these containers.
             Ok(())
         } else {
@@ -5601,27 +5601,6 @@ fn strip_metadata_from_image(
         } else {
             let mut metadata = match WritableMetadata::new_from_path(image) {
                 Ok(metadata) => metadata,
-                Err(error) if is_tiff => {
-                    if let Err(fallback_error) = tiff_preserve_remove_tags(image, &planned_removals)
-                    {
-                        result.errors.push(format!(
-                            "failed to read writable EXIF metadata: {error}; preserving TIFF strip fallback failed: {fallback_error}"
-                        ));
-                        return result;
-                    }
-                    result.stripped = true;
-                    if verify {
-                        match verify_strip_result(image, mode) {
-                            Ok(()) => {
-                                result.verified = true;
-                            }
-                            Err(error) => {
-                                result.errors.push(format!("verification failed: {error}"))
-                            }
-                        }
-                    }
-                    return result;
-                }
                 Err(error) => {
                     result
                         .errors
@@ -5639,14 +5618,7 @@ fn strip_metadata_from_image(
                 }
             }
 
-            let write = persist_metadata(image, &metadata, None).or_else(|error| {
-                if !is_tiff {
-                    return Err(error);
-                }
-                tiff_preserve_remove_tags(image, &planned_removals).map_err(|fallback| {
-                    format!("{error}; preserving TIFF strip fallback failed: {fallback}")
-                })
-            });
+            let write = persist_metadata(image, &metadata, None);
             if let Err(error) = write {
                 result
                     .errors
@@ -5733,47 +5705,6 @@ fn set_file_created_modified_timestamps(image: &Path, timestamp: SystemTime) -> 
         .open(image)
         .and_then(|file| file.set_times(times))
         .map_err(|error| error.to_string())
-}
-
-fn strip_tiff_full_metadata(image: &Path) -> Result<(), String> {
-    if is_bigtiff_image(image) {
-        return tiff_preserve_strip_full_metadata(image);
-    }
-
-    let mut metadata = match WritableMetadata::new_from_path(image) {
-        Ok(metadata) => metadata,
-        Err(error) => {
-            return tiff_preserve_strip_full_metadata(image).map_err(|fallback_error| {
-                format!(
-                    "failed to read writable EXIF metadata: {error}; preserving TIFF strip fallback failed: {fallback_error}"
-                )
-            });
-        }
-    };
-    let preserved_tags = metadata
-        .get_ifds()
-        .iter()
-        .filter(|ifd| ifd.get_ifd_type() == ExifTagGroup::GENERIC)
-        .flat_map(|ifd| {
-            ifd.get_tags()
-                .iter()
-                .filter(|tag| TIFF_VISUAL_STRUCTURAL_TAG_IDS.contains(&tag.as_u16()))
-                .cloned()
-                .map(|tag| (ifd.get_ifd_type(), ifd.get_generic_ifd_nr(), tag))
-                .collect::<Vec<_>>()
-        })
-        .collect::<Vec<(ExifTagGroup, u32, WritableExifTag)>>();
-
-    metadata.reduce_to_a_minimum();
-    for (group, ifd_number, tag) in preserved_tags {
-        metadata.get_ifd_mut(group, ifd_number).set_tag(tag);
-    }
-    metadata.write_to_file(image).or_else(|error| {
-        // Some valid TIFFs lack resolution tags required by little_exif.
-        tiff_preserve_strip_full_metadata(image).map_err(|fallback| {
-            format!("failed to write stripped EXIF metadata: {error}; preserving TIFF strip fallback failed: {fallback}")
-        })
-    })
 }
 
 #[derive(Debug, Clone)]
@@ -5874,11 +5805,6 @@ fn is_tiff_image(image: &Path) -> bool {
     detect_file_kind(image).file_type == "TIFF"
 }
 
-fn is_bigtiff_image(image: &Path) -> bool {
-    read_file_signature(image)
-        .is_some_and(|signature| signature.starts_with(b"II+\0") || signature.starts_with(b"MM\0+"))
-}
-
 fn is_required_tiff_structural_field(field: &Field) -> bool {
     field.tag.context() == Context::Tiff
         && (TIFF_VISUAL_STRUCTURAL_TAG_IDS.contains(&field.tag.number())
@@ -5904,11 +5830,14 @@ fn is_required_tiff_structural_field(field: &Field) -> bool {
 }
 
 const TIFF_VISUAL_STRUCTURAL_TAG_IDS: &[u16] = &[
+    0x00FE, // NewSubfileType
+    0x00FF, // SubfileType
     0x0100, // ImageWidth
     0x0101, // ImageLength
     0x0102, // BitsPerSample
     0x0103, // Compression
     0x0106, // PhotometricInterpretation
+    0x010A, // FillOrder
     0x0111, // StripOffsets
     0x0112, // Orientation
     0x0115, // SamplesPerPixel
@@ -5917,6 +5846,8 @@ const TIFF_VISUAL_STRUCTURAL_TAG_IDS: &[u16] = &[
     0x011A, // XResolution
     0x011B, // YResolution
     0x011C, // PlanarConfiguration
+    0x0124, // T4Options
+    0x0125, // T6Options
     0x0128, // ResolutionUnit
     0x013D, // Predictor
     0x0140, // ColorMap
@@ -5927,6 +5858,20 @@ const TIFF_VISUAL_STRUCTURAL_TAG_IDS: &[u16] = &[
     0x014A, // SubIFDs
     0x0152, // ExtraSamples
     0x0153, // SampleFormat
+    0x015B, // JPEGTables
+    0x0200, // JPEGProc
+    0x0201, // JPEGInterchangeFormat
+    0x0202, // JPEGInterchangeFormatLength
+    0x0203, // JPEGRestartInterval
+    0x0205, // JPEGLosslessPredictors
+    0x0206, // JPEGPointTransforms
+    0x0207, // JPEGQTables
+    0x0208, // JPEGDCTables
+    0x0209, // JPEGACTables
+    0x0211, // YCbCrCoefficients
+    0x0212, // YCbCrSubSampling
+    0x0213, // YCbCrPositioning
+    0x0214, // ReferenceBlackWhite
     0x8773, // ICC profile
 ];
 
@@ -5942,9 +5887,11 @@ fn writable_group_from_context(context: Context) -> Option<ExifTagGroup> {
 
 fn verify_strip_result(image: &Path, mode: &StripMode) -> Result<(), String> {
     let metadata = read_metadata(image)?;
-    let is_tiff = is_tiff_image(image);
-    let remaining = metadata
-        .exif
+    verify_stripped_fields(&metadata.exif, mode, false)
+}
+
+fn verify_stripped_fields(exif: &Exif, mode: &StripMode, is_tiff: bool) -> Result<(), String> {
+    let remaining = exif
         .fields()
         .filter(|field| mode.should_remove(field, is_tiff))
         .map(|field| field.tag.to_string())
@@ -6785,7 +6732,20 @@ fn apply_write(
         }
     }
 
-    let safety_snapshot = if dry_run || writable_tags.is_empty() {
+    let mut tiff = if is_tiff_image(image) {
+        match tiff_edit::Edit::open(image) {
+            Ok(edit) => Some(edit),
+            Err(error) => {
+                result
+                    .errors
+                    .push(format!("failed to read TIFF metadata: {error}"));
+                return result;
+            }
+        }
+    } else {
+        None
+    };
+    let safety_snapshot = if dry_run || writable_tags.is_empty() || tiff.is_some() {
         None
     } else {
         match WriteSafetySnapshot::from_image(image, strip_mode) {
@@ -6799,7 +6759,10 @@ fn apply_write(
 
     if let Some(strip_mode) = strip_mode {
         let error_count_before_strip = result.errors.len();
-        let strip_result = strip_metadata_from_image(image, dry_run, false, strip_mode);
+        let strip_result = match &mut tiff {
+            Some(edit) => edit.remove(strip_mode),
+            None => strip_metadata_from_image(image, dry_run, false, strip_mode),
+        };
         result.strip_attempted = true;
         result.stripped = strip_result.stripped;
         result.removed_tags = strip_result.removed_tags;
@@ -6815,64 +6778,38 @@ fn apply_write(
         }
     }
 
-    // An unmodified snapshot is also the writer's input. After stripping we
-    // must reload the file, otherwise removed tags would be reintroduced.
+    // Non-TIFF writers can reuse the snapshot as input unless stripping
+    // already changed the on-disk metadata.
     let buffered = match (&safety_snapshot, strip_mode) {
-        (Some(WriteSafetySnapshot::Full { file_bytes, .. }), None) => {
-            buffered_format(file_bytes).map(|format| (file_bytes, format))
+        (Some(snapshot), None) => {
+            buffered_format(&snapshot.file_bytes).map(|format| (&snapshot.file_bytes, format))
         }
         _ => None,
     };
-    let is_tiff = buffered.is_none() && is_tiff_image(image);
-    let mut writable_metadata_read_error = None;
-    let append = matches!(
-        safety_snapshot,
-        Some(WriteSafetySnapshot::TiffAppend { .. })
-    );
-    let mut metadata = if append {
-        None
-    } else {
-        let existing = match buffered {
+    let mut metadata = tiff.is_none().then(|| {
+        match buffered {
             Some((bytes, format)) => WritableMetadata::new_from_vec(bytes, format),
             None => WritableMetadata::new_from_path(image),
-        };
-        match existing {
-            Ok(metadata) => Some(metadata),
-            Err(error) if is_tiff => {
-                writable_metadata_read_error = Some(error.to_string());
-                None
-            }
-            Err(_) => Some(WritableMetadata::new()),
         }
-    };
-    let fallback_read_metadata =
-        if metadata.is_none() && (args.no_overwrite || !custom_tags.is_empty()) {
-            match read_exif(image, &mut Vec::new(), append) {
-                Ok(metadata) => Some(metadata),
-                Err(error) => {
-                    result.errors.push(format!(
-                        "failed to read EXIF metadata for TIFF fallback: {error}"
-                    ));
-                    return result;
-                }
+        .unwrap_or_else(|_| WritableMetadata::new())
+    });
+    let replaces_non_custom_user_comment = if custom_tags.is_empty() {
+        false
+    } else if let Some(edit) = &tiff {
+        match edit.has_foreign_comment() {
+            Ok(value) => value,
+            Err(error) => {
+                result.errors.push(error);
+                return result;
             }
-        } else {
-            None
-        };
-
-    let replaces_non_custom_user_comment = if let Some(metadata) = metadata.as_ref() {
-        metadata
-            .get_tag(&WritableExifTag::UserComment(Vec::new()))
-            .any(|tag| !writable_user_comment_has_custom_payload(tag))
+        }
     } else {
-        fallback_read_metadata.as_ref().is_some_and(|metadata| {
-            metadata
-                .fields()
-                .filter(|field| field.tag == Tag::UserComment)
-                .any(|field| !is_exifmeta_custom_payload_field(field))
+        metadata.as_ref().is_some_and(|m| {
+            m.get_tag(&WritableExifTag::UserComment(Vec::new()))
+                .any(|tag| !writable_user_comment_has_custom_payload(tag))
         })
     };
-    if !custom_tags.is_empty() && replaces_non_custom_user_comment {
+    if replaces_non_custom_user_comment {
         result
             .warnings
             .push("replacing existing non-exifmeta UserComment".to_string());
@@ -6883,14 +6820,13 @@ fn apply_write(
     let mut allowed_write_keys = HashSet::new();
     for tag in writable_tags {
         let is_custom_payload = matches!(tag, WritableExifTag::UserComment(_));
-        let already_exists = metadata
-            .as_ref()
-            .is_some_and(|metadata| metadata.get_tag(&tag).next().is_some())
-            || metadata.is_none()
-                && fallback_read_metadata
-                    .as_ref()
-                    .is_some_and(|metadata| readable_metadata_has_writable_tag(metadata, &tag));
-        if args.no_overwrite && !is_custom_payload && already_exists {
+        if args.no_overwrite
+            && !is_custom_payload
+            && (metadata
+                .as_ref()
+                .is_some_and(|m| m.get_tag(&tag).next().is_some())
+                || tiff.as_ref().is_some_and(|edit| edit.contains(&tag)))
+        {
             result.skipped.push(format!(
                 "{} already exists",
                 writable_tag_name(&tag).unwrap_or("EXIF tag")
@@ -6898,8 +6834,8 @@ fn apply_write(
             continue;
         }
 
-        allowed_write_keys.insert(ExifTagKey::from_writable_tag(&tag));
         if let Some(metadata) = metadata.as_mut() {
+            allowed_write_keys.insert(ExifTagKey::from_writable_tag(&tag));
             metadata.set_tag(tag.clone());
         }
         pending_write_tags.push(tag);
@@ -6920,36 +6856,34 @@ fn apply_write(
         return result;
     }
 
-    if pending_written > 0 {
-        if let Err(error) = write_exif_metadata_to_image(
+    let saved = if let Some(mut edit) = tiff {
+        edit.file.apply_writable_tags(&pending_write_tags);
+        edit.commit(image, |_| Ok(()))
+            .map_err(|error| format!("failed to write EXIF metadata: {error}"))
+    } else if pending_written == 0 {
+        return result;
+    } else {
+        let snapshot = safety_snapshot
+            .as_ref()
+            .expect("snapshot for a non-TIFF write");
+        match persist_metadata(
             image,
-            metadata,
-            writable_metadata_read_error.as_deref(),
-            &pending_write_tags,
+            metadata.as_ref().expect("non-TIFF metadata"),
             buffered,
         ) {
-            let message = format!("failed to write EXIF metadata: {error}");
-            let error = if let Some(snapshot) = &safety_snapshot {
-                snapshot.restore(image, &message).err().unwrap_or(message)
-            } else {
-                message
-            };
-            result.errors.push(error);
-        } else if let Some(snapshot) = safety_snapshot {
-            if let Err(error) = snapshot.verify_or_restore(image, &allowed_write_keys) {
-                result.errors.push(error);
-            } else {
-                result.written = pending_written;
-                apply_datetime_offset_file_timestamp(
-                    image,
-                    file_timestamp_after_write,
-                    &mut result,
-                );
+            Ok(()) => snapshot.verify_or_restore(image, &allowed_write_keys),
+            Err(error) => {
+                let message = format!("failed to write EXIF metadata: {error}");
+                Err(snapshot.restore(image, &message).err().unwrap_or(message))
             }
-        } else {
+        }
+    };
+    match saved {
+        Ok(()) => {
             result.written = pending_written;
             apply_datetime_offset_file_timestamp(image, file_timestamp_after_write, &mut result);
         }
+        Err(error) => result.errors.push(error),
     }
 
     result
@@ -7153,72 +7087,9 @@ fn persist_metadata(
     fs::write(image, updated).map_err(|e| e.to_string())
 }
 
-fn write_exif_metadata_to_image(
-    image: &Path,
-    metadata: Option<WritableMetadata>,
-    writable_metadata_read_error: Option<&str>,
-    tags: &[WritableExifTag],
-    buffered: Option<(&Vec<u8>, FileExtension)>,
-) -> Result<(), String> {
-    let is_tiff = buffered.is_none() && is_tiff_image(image);
-    if let Some(metadata) = metadata {
-        return match persist_metadata(image, &metadata, buffered) {
-            Ok(()) => Ok(()),
-            Err(error) if is_tiff => {
-                let primary_error = error.to_string();
-                tiff_preserve_write_tags(image, tags).map_err(|fallback_error| {
-                    format!(
-                        "{primary_error}; preserving TIFF write fallback failed: {fallback_error}"
-                    )
-                })
-            }
-            Err(error) => Err(error.to_string()),
-        };
-    }
-
-    if is_tiff {
-        return tiff_preserve_write_tags(image, tags).map_err(|fallback_error| {
-            writable_metadata_read_error.map_or(fallback_error.clone(), |read_error| {
-                format!(
-                    "little_exif could not decode TIFF ({read_error}); preserving TIFF write fallback failed: {fallback_error}"
-                )
-            })
-        });
-    }
-
-    Err(writable_metadata_read_error
-        .map(ToString::to_string)
-        .unwrap_or_else(|| "failed to read writable EXIF metadata".to_string()))
-}
-
-fn readable_metadata_has_writable_tag(metadata: &Exif, tag: &WritableExifTag) -> bool {
-    let key = ExifTagKey::from_writable_tag(tag);
-    metadata
-        .fields()
-        .any(|field| ExifTagKey::from_field(field) == key)
-}
-
 const TIFF_EXIF_IFD_POINTER_TAG: u16 = 0x8769;
 const TIFF_GPS_IFD_POINTER_TAG: u16 = 0x8825;
 const TIFF_INTEROP_IFD_POINTER_TAG: u16 = 0xA005;
-
-fn tiff_preserve_write_tags(image: &Path, tags: &[WritableExifTag]) -> Result<(), String> {
-    let mut file = PreserveTiffFile::read(image)?;
-    file.apply_writable_tags(tags);
-    file.write(image)
-}
-
-fn tiff_preserve_remove_tags(image: &Path, targets: &[StripRemovalTarget]) -> Result<(), String> {
-    let mut file = PreserveTiffFile::read(image)?;
-    file.remove_targets(targets);
-    file.write(image)
-}
-
-fn tiff_preserve_strip_full_metadata(image: &Path) -> Result<(), String> {
-    let mut file = PreserveTiffFile::read(image)?;
-    file.strip_full_metadata();
-    file.write(image)
-}
 
 // Directory tables and external tag values can be far apart. Never read the
 // intervening strips, tiles or pyramid levels just to inspect their offsets.
@@ -7246,6 +7117,7 @@ impl TiffSource {
 
 #[derive(Debug)]
 struct PreserveTiffFile {
+    root: u64,
     source: TiffSource,
     endian: PreserveTiffEndian,
     layout: PreserveTiffLayout,
@@ -7262,7 +7134,8 @@ impl PreserveTiffFile {
         let endian = PreserveTiffEndian::from_header(&bytes)?;
         let magic = endian.read_u16_at(&bytes, 2)?;
         let layout = PreserveTiffLayout::from_magic(&bytes, endian, magic)?;
-        let mut next_ifd_offset = layout.read_first_ifd_offset(endian, &bytes)?;
+        let root = layout.read_first_ifd_offset(endian, &bytes)?;
+        let mut next_ifd_offset = root;
         let mut seen_offsets = HashSet::new();
         let mut ifds = Vec::new();
 
@@ -7310,6 +7183,7 @@ impl PreserveTiffFile {
         }
 
         Ok(Self {
+            root,
             source,
             endian,
             layout,
@@ -7359,7 +7233,10 @@ impl PreserveTiffFile {
                     ExifTagGroup::GENERIC => {
                         ifd.ifd.remove_tag(target.tag_id);
                         match target.tag_id {
-                            TIFF_EXIF_IFD_POINTER_TAG => ifd.exif = None,
+                            TIFF_EXIF_IFD_POINTER_TAG => {
+                                ifd.exif = None;
+                                ifd.interop = None;
+                            }
                             TIFF_GPS_IFD_POINTER_TAG => ifd.gps = None,
                             _ => {}
                         }
@@ -7396,34 +7273,7 @@ impl PreserveTiffFile {
         }
     }
 
-    fn write(mut self, path: &Path) -> Result<(), String> {
-        let original_len = fs::metadata(path)
-            .map_err(|error| format!("failed to read {} metadata: {error}", path.display()))?
-            .len();
-        let (first_ifd_offset, appended) = self.encode_appended_ifds(original_len, self.layout)?;
-        let mut file = OpenOptions::new()
-            .read(true)
-            .write(true)
-            .open(path)
-            .map_err(|error| format!("failed to open {} for writing: {error}", path.display()))?;
-        file.seek(SeekFrom::End(0))
-            .map_err(|error| format!("failed to seek {}: {error}", path.display()))?;
-        file.write_all(&appended).map_err(|error| {
-            format!(
-                "failed to append TIFF metadata to {}: {error}",
-                path.display()
-            )
-        })?;
-        file.seek(SeekFrom::Start(
-            u64::try_from(self.layout.first_ifd_offset_position())
-                .expect("TIFF header offset position should fit u64"),
-        ))
-        .map_err(|error| format!("failed to seek {} header: {error}", path.display()))?;
-        file.write_all(&self.layout.offset_bytes(self.endian, first_ifd_offset)?)
-            .map_err(|error| format!("failed to update {} TIFF header: {error}", path.display()))
-    }
-
-    fn encode_appended_ifds(
+    fn encode_ifds(
         &mut self,
         base_offset: u64,
         layout: PreserveTiffLayout,
@@ -8094,7 +7944,7 @@ impl PreserveTiffWriteEntry {
     }
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 struct PreserveTiffRawEntry {
     tag_id: u16,
     type_id: u16,
@@ -8103,7 +7953,7 @@ struct PreserveTiffRawEntry {
     source_layout: PreserveTiffLayout,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 struct PreserveTiffValueEntry {
     tag_id: u16,
     type_id: u16,
@@ -8507,27 +8357,14 @@ fn checked_add_offset(offset: u64, length: usize) -> Result<u64, String> {
 }
 
 #[derive(Debug, Clone)]
-enum WriteSafetySnapshot {
-    Full {
-        file_bytes: Vec<u8>,
-        fields: Vec<ExifFieldSnapshot>,
-    },
-    TiffAppend {
-        tiff: TiffAppendSafetySnapshot,
-        fields: Vec<ExifFieldSnapshot>,
-    },
+struct WriteSafetySnapshot {
+    file_bytes: Vec<u8>,
+    fields: Vec<ExifFieldSnapshot>,
 }
 
 impl WriteSafetySnapshot {
     fn from_image(image: &Path, strip_mode: Option<&StripMode>) -> Result<Self, String> {
-        let is_tiff = is_tiff_image(image);
-        // Only the preserving writer may use header + length rollback.
-        // Classic TIFF stripping can rewrite the file, so retain a full copy there.
-        let append = is_tiff
-            && (is_bigtiff_image(image)
-                || (strip_mode.is_none()
-                    && fs::metadata(image).is_ok_and(|m| m.len() >= 8 * 1024 * 1024)));
-        let exif = read_exif(image, &mut Vec::new(), append)
+        let exif = read_exif(image, &mut Vec::new())
             .map_err(|error| format!("failed to read EXIF metadata before write: {error}"))?;
         let fields = exif
             .fields()
@@ -8535,16 +8372,9 @@ impl WriteSafetySnapshot {
                 identity: ExifFieldIdentity::from_field(field),
                 tag_key: ExifTagKey::from_field(field),
                 display_name: strip_tag_display(field),
-                removal_allowed: strip_mode.is_some_and(|mode| mode.should_remove(field, is_tiff)),
+                removal_allowed: strip_mode.is_some_and(|mode| mode.should_remove(field, false)),
             })
             .collect();
-
-        if append {
-            return Ok(Self::TiffAppend {
-                tiff: TiffAppendSafetySnapshot::from_image(image)?,
-                fields,
-            });
-        }
 
         let file_bytes = fs::read(image).map_err(|error| {
             format!(
@@ -8552,7 +8382,7 @@ impl WriteSafetySnapshot {
                 image.display()
             )
         })?;
-        Ok(Self::Full { file_bytes, fields })
+        Ok(Self { file_bytes, fields })
     }
 
     fn verify_or_restore(
@@ -8568,29 +8398,20 @@ impl WriteSafetySnapshot {
     }
 
     fn restore(&self, image: &Path, error: &str) -> Result<(), String> {
-        match self {
-            Self::Full { file_bytes, .. } => {
-                fs::write(image, file_bytes).map_err(|restore_error| {
-                    format!("{error}; failed to restore original file: {restore_error}")
-                })
-            }
-            Self::TiffAppend { tiff, .. } => tiff.restore(image, error),
-        }
+        fs::write(image, &self.file_bytes).map_err(|restore_error| {
+            format!("{error}; failed to restore original file: {restore_error}")
+        })
     }
 
     fn verify(&self, image: &Path, allowed_write_keys: &HashSet<ExifTagKey>) -> Result<(), String> {
-        let exif = read_exif(
-            image,
-            &mut Vec::new(),
-            matches!(self, Self::TiffAppend { .. }),
-        )
-        .map_err(|error| format!("failed to verify EXIF metadata after write: {error}"))?;
+        let exif = read_exif(image, &mut Vec::new())
+            .map_err(|error| format!("failed to verify EXIF metadata after write: {error}"))?;
         let after_fields = exif
             .fields()
             .map(ExifFieldIdentity::from_field)
             .collect::<HashSet<_>>();
         let mut missing = self
-            .fields()
+            .fields
             .iter()
             .filter(|field| {
                 !field.removal_allowed
@@ -8610,72 +8431,6 @@ impl WriteSafetySnapshot {
                 missing.join(", ")
             ))
         }
-    }
-
-    fn fields(&self) -> &[ExifFieldSnapshot] {
-        match self {
-            Self::Full { fields, .. } | Self::TiffAppend { fields, .. } => fields,
-        }
-    }
-}
-
-#[derive(Debug, Clone)]
-struct TiffAppendSafetySnapshot {
-    endian: PreserveTiffEndian,
-    layout: PreserveTiffLayout,
-    original_first_ifd_offset: u64,
-    original_len: u64,
-}
-
-impl TiffAppendSafetySnapshot {
-    fn from_image(image: &Path) -> Result<Self, String> {
-        let signature = read_file_signature(image)
-            .ok_or_else(|| format!("failed to read {} TIFF header", image.display()))?;
-        let endian = PreserveTiffEndian::from_header(&signature)?;
-        let magic = endian.read_u16_at(&signature, 2)?;
-        let layout = PreserveTiffLayout::from_magic(&signature, endian, magic)?;
-        let original_first_ifd_offset = layout.read_first_ifd_offset(endian, &signature)?;
-        let original_len = fs::metadata(image)
-            .map_err(|error| format!("failed to read {} metadata: {error}", image.display()))?
-            .len();
-
-        Ok(Self {
-            endian,
-            layout,
-            original_first_ifd_offset,
-            original_len,
-        })
-    }
-
-    fn restore(&self, image: &Path, error: &str) -> Result<(), String> {
-        let mut file = OpenOptions::new()
-            .read(true)
-            .write(true)
-            .open(image)
-            .map_err(|restore_error| {
-                format!("{error}; failed to open original file for restore: {restore_error}")
-            })?;
-        file.seek(SeekFrom::Start(
-            u64::try_from(self.layout.first_ifd_offset_position())
-                .expect("TIFF header offset position should fit u64"),
-        ))
-        .map_err(|restore_error| {
-            format!("{error}; failed to seek original TIFF header: {restore_error}")
-        })?;
-        file.write_all(
-            &self
-                .layout
-                .offset_bytes(self.endian, self.original_first_ifd_offset)
-                .map_err(|restore_error| {
-                    format!("{error}; failed to encode original TIFF offset: {restore_error}")
-                })?,
-        )
-        .map_err(|restore_error| {
-            format!("{error}; failed to restore original TIFF header: {restore_error}")
-        })?;
-        file.set_len(self.original_len).map_err(|restore_error| {
-            format!("{error}; failed to truncate appended TIFF metadata: {restore_error}")
-        })
     }
 }
 
@@ -9240,6 +8995,7 @@ fn rational_with_denominator(value: f64, denominator: u32) -> uR64 {
 
 #[cfg(test)]
 mod tests {
+    mod tiff_reuse;
     use super::*;
 
     use exif::{Context, Tag};
@@ -12700,7 +12456,7 @@ exif:
     }
 
     #[test]
-    fn write_pyramid_tiff_falls_back_and_preserves_image_offsets() {
+    fn write_pyramid_tiff_preserves_image_offsets() {
         let directory = temporary_test_directory("write-pyramid-tiff-fallback");
         let image = directory.join("image.tif");
         let offsets = write_synthetic_pyramid_tiff(&image);
@@ -12917,7 +12673,7 @@ exif:
     }
 
     #[test]
-    fn strip_selective_bigtiff_uses_preserving_fallback() {
+    fn strip_selective_bigtiff_preserves_offsets() {
         let directory = temporary_test_directory("strip-selective-bigtiff");
         let image = directory.join("image.tif");
         let offsets = write_synthetic_bigtiff(&image, None);
@@ -12996,7 +12752,7 @@ exif:
     }
 
     #[test]
-    fn write_large_tiff_appends_and_restores_on_verification_error() {
+    fn write_large_tiff_reuses_and_restores_on_verification_error() {
         let directory = temporary_test_directory("write-large-tiff");
         let path = directory.join("large.tif");
         write_synthetic_pyramid_tiff(&path);
@@ -13018,10 +12774,12 @@ exif:
         );
         let bytes = fs::read(&path).unwrap();
         assert!(bytes.len() > 8 << 20);
-        let snapshot = WriteSafetySnapshot::from_image(&path, None).unwrap();
-        assert!(matches!(&snapshot, WriteSafetySnapshot::TiffAppend { .. }));
-        tiff_preserve_strip_full_metadata(&path).unwrap();
-        assert!(snapshot.verify_or_restore(&path, &HashSet::new()).is_err());
+        let mut edit = tiff_edit::Edit::open(&path).unwrap();
+        edit.file.strip_full_metadata();
+        assert!(
+            edit.commit(&path, |_| Err("injected verification failure".into()))
+                .is_err()
+        );
         assert_eq!(fs::read(&path).unwrap(), bytes);
         fs::remove_dir_all(directory).unwrap();
     }

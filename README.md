@@ -137,7 +137,11 @@ exifmeta write metadata.yml --jobs 1
 
 The memory estimate can lower the worker count even with an explicit limit. If two paths point to the same file or file identity is uncertain, the batch runs sequentially. Reports and timestamp offsets follow the resolved filename order, even when files finish out of order.
 
-For BigTIFF and ordinary writes to classic TIFF files of at least 8 MiB, `write` appends new metadata directories and updates the header. This avoids copying pixel data. Repeated writes can increase file size and leave earlier metadata in the file. Metadata replacement does not securely erase previous values.
+For TIFF and BigTIFF, `write`, `strip` and interactive edits leave pixel data in place. If the final tags are unchanged, exifmeta skips the metadata write and still applies any requested timestamp changes.
+
+The first change reserves two areas at the end of the file. Later edits alternate between them so the previous version stays readable during an update. File size stays fixed while the metadata fits. Larger edits can expand the reservation. If another editor changes the layout and exifmeta cannot verify the space is safe to reuse, it can start a new reservation.
+
+Earlier file growth remains. Removed values can still be recovered from older metadata, including after `strip --privacy`. Use a separate sanitization workflow if you need secure erasure.
 
 Use `--datetime-offset` to keep images with the same date in filename order when apps sort by capture time. Each file with metadata gets a one-second offset in the resolved write order, and the file create/modify timestamps are set to the same offset time:
 

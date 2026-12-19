@@ -1,6 +1,6 @@
 [package]
 name = "exifmeta"
-version = "1.6.0"
+version = "1.7.0"
 edition = "2024"
 description = "EXIF read/write/remove tool"
 license = "MIT"
@@ -46,6 +46,6 @@ lto = "thin"
 codegen-units = 1
 
 [profile.release]
-strip = true    # Automatically strip symbols from the binary.
+strip = true  # Automatically strip symbols from the binary.
 opt-level = 3
 lto = true

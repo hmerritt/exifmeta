@@ -30,8 +30,11 @@ Build the release binary and put ExifTool on your path. The benchmark copies the
 cargo build --release --locked
 python tools/benchmark_write.py target/release/exifmeta photo.jpg --count 1000
 python tools/benchmark_write.py target/release/exifmeta photo.jpg --count 1000 --jobs 1
-python tools/benchmark_write.py target/release/exifmeta scan.tif
+python tools/benchmark_write.py target/release/exifmeta scan.tif --edits 101
+python tools/benchmark_write.py target/release/exifmeta scan.tif --edits 101 --identical
 ```
+
+With `--edits 101`, each run starts with a fresh copy and edits it 100 more times. The benchmark alternates between equal-length Model values unless you specify `--identical`. It reports initial and repeat timings separately and tracks the largest increase over each file's size after the first write. Expect zero additional bytes on TIFF and BigTIFF once both values fit in a verified reservation.
 
 On Windows, use `target/release/exifmeta.exe`. Pass several images to cycle through a mix of formats. Use `--scratch` to select the volume and `--repeat` to change the default of three runs. Allow space for a full batch of copies. Compare the same inputs on the same volume and check image integrity separately, especially when changing a container writer.
 
